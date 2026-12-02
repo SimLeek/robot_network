@@ -6,6 +6,7 @@ if typing.TYPE_CHECKING:
     from robonet.endpoint.radio_system import RobotRadio
 
 import asyncio
+from robonet import liveness
 from robonet.logging_setup import setup_logging
 log = setup_logging()
 import robonet.endpoint.settings as settings_
@@ -34,6 +35,7 @@ class RobotNode:
         self.loop = asyncio.get_running_loop()
         self.radio.setup(self)
         self.hardware.setup(self)
+        liveness.start('endpoint')
         try:
             await asyncio.gather(
                 *self.radio.async_loops(),

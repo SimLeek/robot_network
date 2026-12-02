@@ -44,6 +44,8 @@ class RobonetAIClient(ABC):
         self._last_heartbeat_sent: float = 0.0
         self.brain_health: Optional[dict] = None  # last {'channels': {...}} received via on_robonet_health
         self._last_counts: dict = {}  # (label, segment) -> write_count last delivered
+        self._want_control: Optional[str] = None  # last set_want_control value, re-sent after a reconnect
+        self.reconnects = 0
         self.channel_info: dict = {}  # label -> {'shape': tuple, 'dtype': str}, from 'frame_info' events
 
     # -- required: every AI implementation must decide what these mean to it --
@@ -118,6 +120,8 @@ class RobonetAIClient(ABC):
         stop() is called or an on_robonet_shutdown event arrives."""
         self._running = True
         while self._running:
+            if not self.bridge.connected and self._reconnect():
+                continue
             msg = self.bridge.recv(timeout_s=0.0)
             if msg is not None:
                 self._dispatch(msg)
@@ -141,10 +145,29 @@ class RobonetAIClient(ABC):
             self.on_tick()
             time.sleep(poll_interval_s)
 
+    def _reconnect(self) -> bool:
+        """The bridge connection dropped (the brain exited, e.g. restarted
+        after its event loop stalled): reconnect, re-attach the channels
+        and repeat the last control request, so actions don't go silently
+        nowhere. Tries for up to a second per call."""
+        if not self.bridge.connect(retry_interval_s=0.2, timeout_s=1.0):
+            return False
+        self.reconnects += 1
+        self._last_counts.clear()
+        log.warning(f'[bridge] reconnected to robonet (reconnect #{self.reconnects})')
+        # heartbeat first: the brain drops a control request from an AI it
+        # has not yet heard a heartbeat from
+        self.bridge.send({'event': 'heartbeat'})
+        self._last_heartbeat_sent = time.time()
+        if self._want_control is not None:
+            self.bridge.send({'event': 'want_control', 'value': self._want_control})
+        return True
+
     def set_want_control(self, value: str) -> bool:
         """Tells robonet whether this AI wants control or wants the
         human to have it. Doesn't force anything on its own -- purely
         a signal robonet can act on (or not)."""
+        self._want_control = value
         return self.bridge.send({'event': 'want_control', 'value': value})
 
     # -- actions: carried out by the brain only while this AI has control
@@ -158,9 +181,18 @@ class RobonetAIClient(ABC):
     def send_mouse_move(self, x_frac: float, y_frac: float) -> bool:
         return self.bridge.send({'event': 'mouse_move', 'x': float(x_frac), 'y': float(y_frac)})
 
-    def send_mouse_button(self, button: str, pressed: bool) -> bool:
-        """button: 'left' | 'right' | 'middle'"""
-        return self.bridge.send({'event': 'mouse_button', 'button': button, 'pressed': bool(pressed)})
+    def send_mouse_move_rel(self, dx_frac: float, dy_frac: float) -> bool:
+        """Move the pointer by a fraction of the frame. Repeated small moves add
+        up on screens that don't re-centre the pointer (menus, inventories);
+        in games that do, it is the same as an absolute move near the centre."""
+        return self.bridge.send({'event': 'mouse_move_rel', 'dx': float(dx_frac), 'dy': float(dy_frac)})
+
+    def send_mouse_button(self, button: str, pressed: bool, at_current: bool = False) -> bool:
+        """button: 'left' | 'right' | 'middle'. at_current: click where the
+        pointer is (use with send_mouse_move_rel) instead of at the last
+        absolute position."""
+        return self.bridge.send({'event': 'mouse_button', 'button': button, 'pressed': bool(pressed),
+                                 'at_current': bool(at_current)})
 
     def send_scroll(self, delta: int) -> bool:
         return self.bridge.send({'event': 'scroll', 'delta': int(delta)})

@@ -14,7 +14,8 @@ import time
 import numpy as np
 
 from robonet.buffers.buffer_objects import (
-    KeyEvent, MouseEvent, RobotCapabilities, ReadSelectionRequest, SelectionText,
+    KeyEvent, MouseEvent, MouseMoveRel, MOUSE_AT_CURRENT, PointerState, RobotCapabilities, ReadSelectionRequest,
+    SelectionText,
 )
 from robonet.desktop_control_spec import DESKTOP_CONTROL_INTERFACE_SPEC, AI_SUPPORTED_KEYS
 from robonet.endpoint.desktop_capture import DesktopCaptureError
@@ -36,6 +37,19 @@ settings = settings_.get()
 KEY_WATCHDOG_TIMEOUT_S = 1.0
 
 log = logging.getLogger(__name__)
+
+# pyautogui drives X through one module-global python-xlib Display, which is
+# not thread-safe: two threads sending requests at once can leave one waiting
+# forever for a reply the other read. The event loop deadlocked this way in
+# keyDown while the key watchdog thread ran keyUp, and every later key and
+# mouse event was dropped while video kept streaming. All pyautogui input
+# calls go through _X_LOCK.
+_X_LOCK = threading.RLock()
+
+
+def _gui(fn, *args, **kwargs):
+    with _X_LOCK:
+        return fn(*args, **kwargs)
 
 # pyautogui (via its mouseinfo submodule) hard-crashes on import in any
 # process without a live, connectable DISPLAY -- e.g. a systemd --user service
@@ -101,7 +115,7 @@ def build_desktop_capabilities() -> RobotCapabilities:
          'neuron': i}
         for i, (channel, info) in enumerate(DESKTOP_CONTROL_INTERFACE_SPEC.items())
     ]
-    screen = pyautogui.size()  # actual screen resolution -- NOT settings['cam_res'],
+    screen = _gui(pyautogui.size)  # actual screen resolution -- NOT settings['cam_res'],
                               # which is the transmitted/downscaled size and a
                               # genuinely different number the brain needs to keep
                               # separate for mouse-position scaling to land correctly.
@@ -185,7 +199,7 @@ class DesktopHw(MultiAVRobotHardware):
         # useful. cam_fps still applies; screen capture doesn't
         # meaningfully benefit from a resolution knob the way framerate
         # does for bandwidth.
-        screen = pyautogui.size()
+        screen = _gui(pyautogui.size)
 
         super().__init__(video_sources=video_sources, audio_inputs=audio_inputs,
                          audio_outputs=audio_outputs, sample_rate=48000,
@@ -194,6 +208,8 @@ class DesktopHw(MultiAVRobotHardware):
         self._held_keys: dict = {}   # key name -> last refresh time (monotonic)
         self._held_buttons: set = set()
         self.blocked_presses = 0
+        self._ptr_thread: threading.Thread = None
+        self._last_pointer = None
         try:
             configured = list(settings['blocked_key_combos'] or [])
         except KeyError:
@@ -208,6 +224,8 @@ class DesktopHw(MultiAVRobotHardware):
         self._kw_stop.clear()
         self._kw_thread = threading.Thread(target=self._key_watchdog_loop, daemon=True)
         self._kw_thread.start()
+        self._ptr_thread = threading.Thread(target=self._pointer_loop, daemon=True)
+        self._ptr_thread.start()
         log.info(f'Desktop hardware started (video source: {self._active_video})')
 
     def build_capabilities(self) -> RobotCapabilities:
@@ -218,6 +236,7 @@ class DesktopHw(MultiAVRobotHardware):
         return super().handlers | {
             'KeyEvent': self._on_key_event,
             'MouseEvent': self._on_mouse_event,
+            'MouseMoveRel': self._on_mouse_move_rel,
             'ReadSelectionRequest': self._on_read_selection_request,
         }
 
@@ -233,12 +252,12 @@ class DesktopHw(MultiAVRobotHardware):
                                 f'(held={sorted(self._held_keys)}, modifiers={obj.modifiers!r})')
                     return
                 if obj.key not in self._held_keys:
-                    pyautogui.keyDown(obj.key)
+                    _gui(pyautogui.keyDown, obj.key)
                 # Already-held keys just refresh their watchdog stamp --
                 # the brain re-sends key-down periodically while held.
                 self._held_keys[obj.key] = time.monotonic()
             else:
-                pyautogui.keyUp(obj.key)
+                _gui(pyautogui.keyUp, obj.key)
                 self._held_keys.pop(obj.key, None)
         except pyautogui.FailSafeException:
             log.warning('pyautogui failsafe triggered (mouse in corner) -- ignoring key event')
@@ -249,19 +268,33 @@ class DesktopHw(MultiAVRobotHardware):
         button = _MOUSE_BUTTON_NAMES.get(obj.button, 'left')
         try:
             if obj.event_type == 0:      # move
-                pyautogui.moveTo(obj.x, obj.y)
+                _gui(pyautogui.moveTo, obj.x, obj.y)
             elif obj.event_type == 1:    # press
-                pyautogui.mouseDown(x=obj.x, y=obj.y, button=button)
+                if obj.x == MOUSE_AT_CURRENT and obj.y == MOUSE_AT_CURRENT:
+                    _gui(pyautogui.mouseDown, button=button)
+                else:
+                    _gui(pyautogui.mouseDown, x=obj.x, y=obj.y, button=button)
                 self._held_buttons.add(button)
             elif obj.event_type == 2:    # release
-                pyautogui.mouseUp(x=obj.x, y=obj.y, button=button)
+                if obj.x == MOUSE_AT_CURRENT and obj.y == MOUSE_AT_CURRENT:
+                    _gui(pyautogui.mouseUp, button=button)
+                else:
+                    _gui(pyautogui.mouseUp, x=obj.x, y=obj.y, button=button)
                 self._held_buttons.discard(button)
             elif obj.event_type == 3:    # scroll
-                pyautogui.scroll(obj.delta)
+                _gui(pyautogui.scroll, obj.delta)
         except pyautogui.FailSafeException:
             log.warning('pyautogui failsafe triggered (mouse in corner) -- ignoring mouse event')
         except Exception as e:
             log.error(f'MouseEvent replay failed (type={obj.event_type}): {e}')
+
+    def _on_mouse_move_rel(self, hostname: str, obj: MouseMoveRel):
+        try:
+            _gui(pyautogui.moveRel, obj.dx, obj.dy)
+        except pyautogui.FailSafeException:
+            log.warning('pyautogui failsafe triggered (mouse in corner) -- ignoring mouse move')
+        except Exception as e:
+            log.error(f'MouseMoveRel replay failed: {e}')
 
     def _on_read_selection_request(self, hostname: str, obj: ReadSelectionRequest):
         """Runs xsel to read the X11 PRIMARY selection (whatever's
@@ -298,13 +331,13 @@ class DesktopHw(MultiAVRobotHardware):
         disconnects or the endpoint shuts down mid-press."""
         for key in list(self._held_keys):
             try:
-                pyautogui.keyUp(key)
+                _gui(pyautogui.keyUp, key)
             except Exception:
                 pass
         self._held_keys.clear()
         for button in list(self._held_buttons):
             try:
-                pyautogui.mouseUp(button=button)
+                _gui(pyautogui.mouseUp, button=button)
             except Exception:
                 pass
         self._held_buttons.clear()
@@ -312,13 +345,45 @@ class DesktopHw(MultiAVRobotHardware):
     def halt(self):
         self._release_all_held()
 
+    # -- pointer reporting ---------------------------------------------------
+
+    def _pointer_loop(self, hz: float = 30.0, resend_s: float = 0.5):
+        """Report the pointer position and whether a cursor is shown (XFixes
+        cursor image has any opaque pixel) whenever it changes, and at least
+        every resend_s. Without XFixes, nothing is reported."""
+        try:
+            from Xlib import display as xdisplay
+            d = xdisplay.Display()
+            d.xfixes_query_version()
+            root = d.screen().root
+        except Exception as e:
+            log.info(f'[hardware] no pointer reporting (XFixes unavailable: {e})')
+            return
+        last_sent = 0.0
+        while not self._kw_stop.wait(1.0 / hz):
+            try:
+                img = d.xfixes_get_cursor_image(root)
+                visible = int(any((p >> 24) & 0xFF for p in img.cursor_image))
+                state = (int(img.x), int(img.y), visible)
+            except Exception as e:
+                log.debug(f'[hardware] cursor query failed: {e}')
+                continue
+            now = time.monotonic()
+            if state != self._last_pointer or now - last_sent > resend_s:
+                self._last_pointer, last_sent = state, now
+                loop = getattr(self.root, 'loop', None) if self.root is not None else None
+                if loop is not None:
+                    # the radio is an asyncio zmq socket: send from the event loop's thread
+                    loop.call_soon_threadsafe(self.root.radio.burst,
+                                              PointerState(x=state[0], y=state[1], visible=state[2]))
+
     def _key_watchdog_sweep(self, now: float):
         for key, last in list(self._held_keys.items()):
             if now - last > KEY_WATCHDOG_TIMEOUT_S:
                 log.warning(f'[hardware] key watchdog releasing stuck key {key!r} '
                             f'(no refresh for {now - last:.2f}s)')
                 try:
-                    pyautogui.keyUp(key)
+                    _gui(pyautogui.keyUp, key)
                 except Exception:
                     pass
                 self._held_keys.pop(key, None)
@@ -331,6 +396,8 @@ class DesktopHw(MultiAVRobotHardware):
         self._kw_stop.set()
         if self._kw_thread is not None:
             self._kw_thread.join(timeout=1.0)
+        if self._ptr_thread is not None:
+            self._ptr_thread.join(timeout=1.0)
         self._release_all_held()
         super().stop()
 

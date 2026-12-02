@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from pathlib import Path
 
+from robonet import liveness
 from robonet.brain.ai_system import AISubSystem
 from robonet.brain.main_system import MenuSubSystem, ServerSystem
 from robonet.brain.radio_system import RadioSubSystem
@@ -22,6 +23,7 @@ async def main(headless: bool = False, monitor_dir=None, monitor_interval_s: flo
     serv = ServerSystem(radio, menu, disp, ai=ai)
     serv.start()
 
+    liveness.start('brain')
     loops = serv.async_loops()
     if monitor_dir is not None:
         from robonet.brain.monitor import Monitor
