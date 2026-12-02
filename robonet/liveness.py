@@ -29,11 +29,14 @@ def _exit() -> None:
     os._exit(STALL_EXIT_CODE)
 
 
-def start(name: str, stall_s: float = 10.0, beat_s: float = 0.5,
-          on_stall: Optional[Callable[[], None]] = None) -> asyncio.Task:
-    """Watch the running loop; call from a coroutine on that loop."""
+def start(name: str, stall_s: float = 30.0, beat_s: float = 0.5,
+          on_stall: Optional[Callable[[], None]] = None, grace_s: float = 60.0) -> asyncio.Task:
+    """Watch the running loop; call from a coroutine on that loop. Not armed for the first
+    grace_s: startup (pipeline setup on a busy disk) can block the loop for a while, and an
+    exit then only restarts the same startup (the brain was killed this way, 2026-12-01)."""
     loop = asyncio.get_running_loop()
     last = [time.monotonic()]
+    armed_at = time.monotonic() + grace_s
 
     async def beat():
         while True:
@@ -44,7 +47,7 @@ def start(name: str, stall_s: float = 10.0, beat_s: float = 0.5,
         while True:
             time.sleep(beat_s)
             idle = time.monotonic() - last[0]
-            if idle > stall_s:
+            if time.monotonic() >= armed_at and idle > stall_s:
                 log.critical(f'[liveness] {name}: event loop has not run for {idle:.1f}s; '
                              f'thread stacks follow, then exit {STALL_EXIT_CODE}')
                 for h in logging.getLogger().handlers + log.handlers:

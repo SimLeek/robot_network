@@ -665,6 +665,8 @@ class GstReceiver:
         self._build_audio_pipeline()
 
     def _ack(self, obj: GstStreamInfo):
+        if self._root is None:  # stream info can arrive before setup() attached the root; the sender re-announces
+            return
         self._root.radio.burst(
             GstStreamInfoAck(hostname=obj.hostname,
                              endpoint_type=obj.endpoint_type))
