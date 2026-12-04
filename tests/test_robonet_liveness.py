@@ -87,7 +87,7 @@ class TestLiveness(unittest.TestCase):
         fired = threading.Event()
 
         async def main():
-            liveness.start('test', stall_s=0.3, beat_s=0.05, on_stall=fired.set)
+            liveness.start('test', stall_s=0.3, beat_s=0.05, on_stall=fired.set, grace_s=0.0)
             await asyncio.sleep(0.2)
             time.sleep(block_s)  # blocks the loop, like a hung synchronous call
             await asyncio.sleep(0.2)
@@ -153,3 +153,17 @@ class TestClientReconnect(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestLivenessGrace(unittest.TestCase):
+
+    def test_a_stall_inside_the_grace_period_is_ignored(self):
+        fired = threading.Event()
+
+        async def main():
+            liveness.start('test', stall_s=0.2, beat_s=0.05, on_stall=fired.set, grace_s=5.0)
+            time.sleep(0.6)  # blocks the loop during startup
+            await asyncio.sleep(0.2)
+
+        asyncio.run(main())
+        self.assertFalse(fired.is_set())
