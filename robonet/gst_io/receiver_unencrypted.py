@@ -174,7 +174,9 @@ class _VideoRecvPipeline:
             if not self._first_packet:
                 self._first_packet = True
                 log.info('[gst-recv] first RTP video packet received')
-            return Gst.PadProbeReturn.OK
+            # removed after the first packet: a Python probe on every packet takes the GIL in the socket
+            # thread, which is what let a busy brain stall the stream (2026-12-11)
+            return Gst.PadProbeReturn.REMOVE
         src.get_static_pad('src').add_probe(
             Gst.PadProbeType.BUFFER, _pkt_probe)
 
@@ -429,7 +431,9 @@ class _AudioRecvPipeline:
             if not self._first_packet:
                 self._first_packet = True
                 log.info('[gst-recv] first RTP audio packet received')
-            return Gst.PadProbeReturn.OK
+            # removed after the first packet: a Python probe on every packet takes the GIL in the socket
+            # thread, which is what let a busy brain stall the stream (2026-12-11)
+            return Gst.PadProbeReturn.REMOVE
 
         src.get_static_pad('src').add_probe(
             Gst.PadProbeType.BUFFER, _pkt_probe)

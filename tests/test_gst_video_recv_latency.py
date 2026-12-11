@@ -14,6 +14,7 @@ frame it could not keep up with, and on the sandbox the AI saw video
 15-25 s old at a full frame rate (2026-12-11).
 """
 
+import sys
 import threading
 import time
 import unittest
@@ -47,18 +48,21 @@ def _index(frame) -> int:  # read each bar at its centre (robust to range conver
 
 class TestSlowConsumerGetsFreshVideo(unittest.TestCase):
 
-    def test_newest_delivered_frame_stays_fresh_when_the_callback_is_slow(self):
+    def _ages(self, slow_s: float, gil_hog: bool) -> list:
+        """Stream 5 s through the real receiver; the age (sent -> delivered) of each frame delivered in the
+        last 2 s. slow_s: the callback's time per frame. gil_hog: a Python thread spinning meanwhile (the
+        brain's busy main thread), so anything in a GStreamer thread that needs the GIL waits for it."""
         Gst.init(None)
         if not (Gst.ElementFactory.find('vp8enc') and Gst.ElementFactory.find('vp8dec')):
             self.skipTest('vp8enc / vp8dec not installed')
         got = []  # (time received, frame index)
 
-        def slow(frame):
+        def on_frame(frame):
             got.append((time.time(), _index(frame)))
-            time.sleep(SLOW_S)
+            time.sleep(slow_s)
 
         info = MagicMock(video_codec='vp8', video_port=PORT, width=W, height=H)
-        recv = _VideoRecvPipeline(info, 'vp8dec', on_frame=slow)
+        recv = _VideoRecvPipeline(info, 'vp8dec', on_frame=on_frame)
         send = Gst.parse_launch(
             f'appsrc name=a is-live=true format=time caps=video/x-raw,format=GRAY8,width={W},height={H},'
             f'framerate={FPS}/1 ! videoconvert ! vp8enc deadline=1 lag-in-frames=0 keyframe-max-dist={FPS} ! '
@@ -78,24 +82,42 @@ class TestSlowConsumerGetsFreshVideo(unittest.TestCase):
                 i += 1
                 time.sleep(1.0 / FPS)
 
+        def hog():
+            while not stop.is_set():
+                sum(range(20000))  # pure Python: holds the GIL between switch intervals
+
+        switch = sys.getswitchinterval()
         try:
+            if gil_hog:
+                sys.setswitchinterval(0.05)  # the hog keeps the GIL 50 ms at a time, as a busy brain thread
             self.assertTrue(recv.build(), 'receive pipeline failed to build')
             recv.play()
             send.set_state(Gst.State.PLAYING)
-            th = threading.Thread(target=feed, daemon=True)
-            th.start()
+            threading.Thread(target=feed, daemon=True).start()
+            if gil_hog:
+                threading.Thread(target=hog, daemon=True).start()
             time.sleep(5.0)
         finally:
             stop.set()
+            sys.setswitchinterval(switch)
             send.set_state(Gst.State.NULL)
             recv.stop()
 
-        self.assertGreater(len(got), 20, 'too few frames delivered')
-        # each frame delivered in the last 2 s: when it was sent vs when it arrived
+        # a starved consumer delivers fewer frames (fine: it skips); what must not happen is old ones
+        self.assertGreater(len(got), 5 if gil_hog else 20, 'too few frames delivered')
         sent_at = {i: t_s for t_s, i in sent}
         ages = [t_recv - sent_at[i] for t_recv, i in got
                 if t_recv >= got[-1][0] - 2.0 and i in sent_at and sent_at[i] <= t_recv]
         self.assertTrue(ages, 'no recent frames to time')
+        return ages
+
+    def test_newest_delivered_frame_stays_fresh_when_the_callback_is_slow(self):
+        ages = self._ages(SLOW_S, gil_hog=False)
+        self.assertLess(float(np.median(ages)), 0.5,
+                        f'delivered video is stale: median age {np.median(ages):.2f} s')
+
+    def test_video_stays_fresh_while_another_python_thread_holds_the_gil(self):
+        ages = self._ages(0.0, gil_hog=True)
         self.assertLess(float(np.median(ages)), 0.5,
                         f'delivered video is stale: median age {np.median(ages):.2f} s')
 
