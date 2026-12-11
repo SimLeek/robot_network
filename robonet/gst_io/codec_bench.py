@@ -5,7 +5,7 @@ Times every installed video encoder with every installed decoder for its codec, 
 RTP, with robonet's own encoder settings (configure_video_encoder) and its real receive pipeline
 (_VideoRecvPipeline): frames carry their index in black / white bars, so each decoded frame's age
 (pushed -> decoded) is measured exactly. Results go to a JSON file; when it exists, the sender and the
-receiver try codecs fastest first (ordered_by_bench) instead of the built-in order.
+receiver try codecs lowest p95 frame age first (ordered_by_bench) instead of the built-in order.
 
     python -m robonet.gst_io.codec_bench [--width 1920 --height 1080 --fps 30 --seconds 4]
         [--out ~/.config/robonet/codec_bench.json]
@@ -121,8 +121,9 @@ def run(width: int, height: int, fps: int, seconds: float, bitrate: int, port: i
 
 
 def ordered_by_bench(names: list, role: str, path: Path = BENCH_PATH) -> list:
-    """names (encoder or decoder candidates, in the built-in order) sorted by their best measured median
-    age; names never measured, or that failed, keep their built-in order after the measured ones.
+    """names (encoder or decoder candidates, in the built-in order) sorted by their best measured p95 age
+    (for control the slow frames matter more than the typical one: on the sandbox software vp8 had the
+    lowest median, 35 ms, but a worse tail than NVENC h264, 55 vs 44 ms); names never measured, or that failed, keep their built-in order after the measured ones.
     role: 'encoder' or 'decoder'. Unchanged when there is no benchmark file."""
     try:
         pairs = json.loads(path.read_text())['pairs']
@@ -132,7 +133,7 @@ def ordered_by_bench(names: list, role: str, path: Path = BENCH_PATH) -> list:
     for p in pairs:
         if p.get('ok'):
             n = p[role]
-            best[n] = min(best.get(n, 1e9), p['median_s'])
+            best[n] = min(best.get(n, 1e9), p['p95_s'])
     key = lambda item: best.get(item[0] if isinstance(item, tuple) else item, 1e9)  # noqa: E731
     return sorted(names, key=key)  # stable: unmeasured keep their order
 
@@ -151,8 +152,8 @@ def main(argv: Optional[list] = None) -> None:
     res = run(a.width, a.height, a.fps, a.seconds, a.bitrate)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, indent=1))
-    ok = sorted((p for p in res['pairs'] if p['ok']), key=lambda p: p['median_s'])
-    print(f'\nwrote {a.out}; fastest first:')
+    ok = sorted((p for p in res['pairs'] if p['ok']), key=lambda p: p['p95_s'])
+    print(f'\nwrote {a.out}; by p95 frame age (the order robonet now tries them in):')
     for p in ok:
         print(f"  {p['encoder']:>12} -> {p['decoder']:<12} median {p['median_s'] * 1000:6.1f} ms  "
               f"p95 {p['p95_s'] * 1000:6.1f} ms  delivered {p['delivered']:.0%}")

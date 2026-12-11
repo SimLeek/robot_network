@@ -3,7 +3,8 @@ tests/test_codec_bench.py
 
 The codec benchmark measures a real chain, and its results reorder the
 encoder / decoder candidates (fastest first; unmeasured or failed ones keep
-their built-in order after the measured ones; no file changes nothing).
+their built-in order after the measured ones; no file changes nothing). Ranked by
+p95 frame age, not the median.
 """
 
 import json
@@ -25,8 +26,8 @@ class TestOrderedByBench(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'b.json'
             p.write_text(json.dumps({'pairs': [
-                {'encoder': 'slowenc', 'decoder': 'adec', 'ok': True, 'median_s': 0.30},
-                {'encoder': 'fastenc', 'decoder': 'adec', 'ok': True, 'median_s': 0.05},
+                {'encoder': 'slowenc', 'decoder': 'adec', 'ok': True, 'median_s': 0.20, 'p95_s': 0.30},
+                {'encoder': 'fastenc', 'decoder': 'adec', 'ok': True, 'median_s': 0.25, 'p95_s': 0.05},
                 {'encoder': 'brokenenc', 'decoder': 'adec', 'ok': False},
             ]}))
             names = [('slowenc', 'h264'), ('otherenc', 'h264'), ('brokenenc', 'h264'), ('fastenc', 'h264')]
