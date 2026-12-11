@@ -581,8 +581,11 @@ class GstReceiver:
                  direct_audio:       bool                                   = False,
                  audio_output_device: str                                   = 'default',
                  recv_audio_callback: Optional[Callable[[np.ndarray], None]] = None,
-                 play_locally: bool = False, channels: int = 1):
+                 play_locally: bool = False, channels: int = 1, video_in_process: bool = True):
+        """video_in_process: run the video pipeline in its own process (video_recv_process.py), so the
+        brain's GIL can never delay the socket or the decoder."""
         self._recv_image_callback = recv_img_callback
+        self._video_in_process    = video_in_process
         self._direct_audio        = direct_audio
         self._audio_device        = audio_output_device
         self._recv_audio_callback = recv_audio_callback
@@ -590,7 +593,7 @@ class GstReceiver:
         self._channels            = channels
 
         self._info:    Optional[GstStreamInfo]      = None
-        self._vpipe:   Optional[_VideoRecvPipeline] = None
+        self._vpipe = None  # _VideoRecvPipeline or VideoRecvProcess
         self._apipe:   Optional[_AudioRecvPipeline] = None
         self._root     = None
         self._glib_loop:   Optional[GLib.MainLoop]    = None
@@ -636,7 +639,11 @@ class GstReceiver:
         if self._recv_image_callback is not None and obj.video_codec:
             for dec_name in _video_decoder_candidates(obj.video_codec):
                 log.info(f'[gst-recv] trying video decoder: {dec_name}')
-                pipe = _VideoRecvPipeline(obj, dec_name, self._recv_image_callback)
+                if self._video_in_process:
+                    from robonet.gst_io.video_recv_process import VideoRecvProcess
+                    pipe = VideoRecvProcess(obj, dec_name, self._recv_image_callback)
+                else:
+                    pipe = _VideoRecvPipeline(obj, dec_name, self._recv_image_callback)
                 if not pipe.build():
                     log.warning(f'[gst-recv] {dec_name}: build failed, trying next')
                     continue
