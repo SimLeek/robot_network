@@ -31,7 +31,9 @@ if TYPE_CHECKING:
 from robonet.buffers.buffer_objects import GstStreamInfo, GstStreamInfoAck
 from robonet.logging_setup import setup_logging
 
-VIDEO_RECV_BUFFER_BYTES = 4 * 1024 * 1024
+# Room for a keyframe burst at the AI resolution (640x360: tens of KB), small enough that a stalled reader
+# cannot build seconds of stale video in the socket (4 MB held ~15-25 s of video on the sandbox, 2026-12-11).
+VIDEO_RECV_BUFFER_BYTES = 512 * 1024
 
 log = setup_logging()
 
@@ -85,7 +87,14 @@ class _VideoRecvPipeline:
     Plain-RTP video receive pipeline (no encryption).
 
     udpsrc(x-rtp,pt=96) -> <rtpdepay> -> [h264/h265parse] -> <decoder>
-        -> videoconvert -> capsfilter(BGR) -> appsink
+        -> queue(leaky, 1 frame) -> videoconvert -> capsfilter(BGR) -> appsink
+
+    The leaky queue after the decoder puts the appsink callback (Python, so it waits for the GIL) on its own
+    thread: socket reading, depayloading and decoding never wait for it, and when it falls behind the queue
+    drops whole decoded frames, keeping the newest. Without it a busy brain thread blocked the streaming
+    thread, the socket backed up with stale packets, and the AI saw video 15-25 s old at a full frame rate
+    (2026-12-11). GIL: revisit in C++ (a native receiver handing frames to shared memory would not need
+    Python per frame at all).
     """
 
     def __init__(self, info: GstStreamInfo, dec_name: str,
@@ -104,11 +113,12 @@ class _VideoRecvPipeline:
         src     = Gst.ElementFactory.make('udpsrc',       'vsrc')
         depay   = Gst.ElementFactory.make(depay_name,     'vdepay')
         dec     = Gst.ElementFactory.make(self._dec_name, 'vdec')
+        vq      = Gst.ElementFactory.make('queue',        'vrq')
         conv    = Gst.ElementFactory.make('videoconvert', 'vconv')
         outcaps = Gst.ElementFactory.make('capsfilter',   'voutcaps')
         sink    = Gst.ElementFactory.make('appsink',      'vsink')
 
-        if None in (src, depay, dec, conv, outcaps, sink):
+        if None in (src, depay, dec, vq, conv, outcaps, sink):
             log.error('[gst-recv] could not instantiate all video recv elements')
             return False
 
@@ -131,7 +141,12 @@ class _VideoRecvPipeline:
         sink.connect('new-sample', self._pull_frame,
                      self._info.width, self._info.height)
 
-        for el in (src, depay, dec, conv, outcaps, sink):
+        vq.set_property('leaky', 2)  # downstream: drop the older decoded frame
+        vq.set_property('max-size-buffers', 1)
+        vq.set_property('max-size-bytes', 0)
+        vq.set_property('max-size-time', 0)
+
+        for el in (src, depay, dec, vq, conv, outcaps, sink):
             p.add(el)
 
         src.link(depay)
@@ -144,7 +159,8 @@ class _VideoRecvPipeline:
         else:
             depay.link(dec)
 
-        dec.link(conv)
+        dec.link(vq)
+        vq.link(conv)
         conv.link(outcaps)
         outcaps.link(sink)
 
