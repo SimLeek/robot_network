@@ -103,6 +103,28 @@ You can either run these as is or modify them for your specific endpoint.
 Endpoint settings live at `~/.robotar/settings.json` (see
 `robonet/endpoint/settings.py`).
 
+### Video setup (required)
+
+An endpoint will not start until `video_send_res` says where video is
+shrunk, since the faster choice depends on the machine:
+
+- `"native"`: send the full screen / camera size; the brain shrinks it
+  after decoding. Full detail for zoom/pan, more work per frame.
+- `[w, h]`, e.g. `[640, 360]`: shrink before encoding. Much cheaper per
+  frame where image work is cheap; zoom/pan only has `w x h` of detail.
+
+Measure both on the endpoint machine, and rank its encoders / decoders
+(robonet then tries them fastest first):
+
+```
+python -m robonet.gst_io.codec_bench --compare-shrink --to 640 360
+python -m robonet.gst_io.codec_bench
+```
+
+On the sandbox (1080p desktop, NVENC h264, AI frame 640x360), shrinking
+first took the encode -> decode leg from 17.2 to 2.6 ms and CPU from 24.8
+to 7.5 ms per frame.
+
 ## Shared secret (PSK) setup
 
 generate 2 PSKs on either machine, then copy both files to both machines:

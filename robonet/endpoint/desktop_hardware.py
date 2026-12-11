@@ -193,17 +193,15 @@ class DesktopHw(MultiAVRobotHardware):
         if speaker_device:
             audio_outputs[f'speaker:{speaker_device}'] = speaker_device
 
-        # Native screen resolution, not settings['cam_res'] -- desktop
-        # content is mostly static and compresses well at full res, and
-        # local (display-side) zoom/pan needs the actual detail to be
-        # useful. cam_fps still applies; screen capture doesn't
-        # meaningfully benefit from a resolution knob the way framerate
-        # does for bandwidth.
+        # settings['video_send_res']: the native screen size (full detail for display-side zoom/pan;
+        # the brain shrinks after decoding) or a smaller size shrunk before encoding. Not cam_res,
+        # which is a camera's capture size. Required: raises if unset (see settings.py).
         screen = _gui(pyautogui.size)
+        width, height = settings_.video_send_size(screen.width, screen.height)
 
         super().__init__(video_sources=video_sources, audio_inputs=audio_inputs,
                          audio_outputs=audio_outputs, sample_rate=48000,
-                         width=screen.width, height=screen.height)
+                         width=width, height=height)
 
         self._held_keys: dict = {}   # key name -> last refresh time (monotonic)
         self._held_buttons: set = set()

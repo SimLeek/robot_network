@@ -117,6 +117,64 @@ class TestSendFramesAlwaysAiAudio(unittest.TestCase):
         self.assertEqual(ai_frame.shape[:2], (480, 640))
 
 
+class TestSendFramesOnArrival(TestSendFramesAlwaysAiAudio):
+    """A received frame goes out when it arrives, not on the next 1/fps tick."""
+
+    def test_new_frame_is_sent_on_arrival(self):
+        import asyncio
+        import threading
+        import time
+        with patch('robonet.brain.menu_system.settings', self._make_settings(ai_fps=1)):  # 1 s tick
+            menu = MenuSubSystem()
+        menu.last_img = np.zeros((480, 640, 3), dtype=np.uint8)
+        menu.last_audio = None
+        menu.root = MagicMock()
+        menu.root.active_sub = None
+        menu.root.displayer = None
+        menu.root.ai = MagicMock()
+        menu.is_running = True
+        from robonet.brain.util.selection_menu import MenuVisState
+        menu._menu.state = MenuVisState.HIDDEN  # the overlay would dim the white frame
+        sent_at = {}
+
+        def update_frame(img):
+            if img.mean() > 100 and 'white' not in sent_at:
+                sent_at['white'] = time.perf_counter()
+                menu.is_running = False
+        menu.root.ai.update_frame.side_effect = update_frame
+
+        def deliver():
+            time.sleep(0.3)  # the loop is waiting out its 1 s tick
+            sent_at['arrived'] = time.perf_counter()
+            menu.on_img(np.full((480, 640, 3), 255, dtype=np.uint8))  # from another thread, like the receiver
+
+        async def main():
+            threading.Thread(target=deliver).start()
+            await asyncio.wait_for(menu.send_frames_always(), 3.0)
+        asyncio.run(main())
+        self.assertLess(sent_at['white'] - sent_at['arrived'], 0.1)
+
+    def test_resends_every_frame_period_without_new_frames(self):
+        import asyncio
+        with patch('robonet.brain.menu_system.settings', self._make_settings(ai_fps=20)):
+            menu = MenuSubSystem()
+        menu.last_img = np.zeros((480, 640, 3), dtype=np.uint8)
+        menu.last_audio = None
+        menu.root = MagicMock()
+        menu.root.active_sub = None
+        menu.root.displayer = None
+        menu.root.ai = MagicMock()
+        menu.is_running = True
+
+        async def main():
+            task = asyncio.create_task(menu.send_frames_always())
+            await asyncio.sleep(0.5)
+            menu.is_running = False
+            await asyncio.wait_for(task, 1.0)
+        asyncio.run(main())
+        self.assertGreaterEqual(menu.root.ai.update_frame.call_count, 8)  # ~10 at 20 fps (menu overlay refresh)
+
+
 def asyncio_run(coro):
     import asyncio
     return asyncio.run(coro)

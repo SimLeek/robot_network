@@ -31,7 +31,11 @@ if TYPE_CHECKING:
 from robonet.buffers.buffer_objects import GstStreamInfo, GstStreamInfoAck
 from robonet.logging_setup import setup_logging
 
-VIDEO_RECV_BUFFER_BYTES = 4 * 1024 * 1024
+def video_recv_buffer_bytes(width: int, height: int) -> int:
+    """UDP receive buffer for a video stream: room for a keyframe burst (half a byte per pixel is several
+    times an H.264 keyframe), small enough that a stalled reader cannot hold seconds of stale video in the
+    socket (a fixed 4 MB held ~15-25 s of 640x360 video on the sandbox, 2026-12-11)."""
+    return max(256 * 1024, width * height // 2)
 
 log = setup_logging()
 
@@ -47,7 +51,9 @@ def _video_decoder_candidates(codec: str) -> list[str]:
         'vp8':  ['nvvp8dec',   'vaapivp8dec',   'v4l2vp8dec',   'vp8dec',  'avdec_vp8'],
         'vp9':  ['nvvp9dec',   'vaapivp9dec',   'v4l2vp9dec',   'vp9dec',  'avdec_vp9'],
     }.get(codec, [f'avdec_{codec}'])
-    found = [name for name in ordered if _has(name)]
+    from robonet.gst_io.codec_bench import ordered_by_bench
+
+    found = ordered_by_bench([name for name in ordered if _has(name)], 'decoder')  # fastest first if benched
     if not found:
         log.warning(f'[gst-recv] no video decoder found for codec {codec!r}')
     else:
@@ -85,13 +91,30 @@ class _VideoRecvPipeline:
     Plain-RTP video receive pipeline (no encryption).
 
     udpsrc(x-rtp,pt=96) -> <rtpdepay> -> [h264/h265parse] -> <decoder>
-        -> videoconvert -> capsfilter(BGR) -> appsink
+        -> queue(leaky, 1 frame) -> videoconvert -> capsfilter(BGR) -> appsink
+
+    No GStreamer thread ever runs Python: the appsink emits no signal, and a puller thread of ours takes the
+    newest frame (try-pull-sample) and calls on_frame. Python needs the GIL, so a streaming thread running a
+    Python callback (the old new-sample signal) stalled whenever the brain's main thread was busy; nothing
+    read the socket meanwhile, it backed up with stale packets, and the AI saw video 15-25 s old at a full
+    frame rate (2026-12-11). The appsink keeps one frame and the leaky queue after the decoder one more,
+    both dropping the older, so a slow consumer only skips frames. GIL: revisit in C++ (a native receiver
+    handing frames to shared memory would not need Python per frame at all).
     """
+
+    # try-pull-sample's wait: returns as soon as a frame is ready, so this only bounds how long stop()
+    # takes to be noticed. Measured on the sandbox (nvh264, 1080p30, 2 x 6 s per value, 2026-12-11):
+    # 1 / 5 / 25 / 50 / 100 ms gave frame age medians 17.5-25.8 ms and the same CPU per frame, with no
+    # order in the timeout -- two runs at one value differed more than the values did.
+    PULL_TIMEOUT_MS = 50
 
     def __init__(self, info: GstStreamInfo, dec_name: str,
                  on_frame: Callable[[np.ndarray], None]):
         self._info     = info
         self._dec_name = dec_name
+        self._sink: Optional[Gst.Element] = None
+        self._puller: Optional[threading.Thread] = None
+        self._pulling = threading.Event()
         self._on_frame = on_frame
         self._pipeline: Optional[Gst.Pipeline] = None
         self._first_packet = False
@@ -104,11 +127,12 @@ class _VideoRecvPipeline:
         src     = Gst.ElementFactory.make('udpsrc',       'vsrc')
         depay   = Gst.ElementFactory.make(depay_name,     'vdepay')
         dec     = Gst.ElementFactory.make(self._dec_name, 'vdec')
+        vq      = Gst.ElementFactory.make('queue',        'vrq')
         conv    = Gst.ElementFactory.make('videoconvert', 'vconv')
         outcaps = Gst.ElementFactory.make('capsfilter',   'voutcaps')
         sink    = Gst.ElementFactory.make('appsink',      'vsink')
 
-        if None in (src, depay, dec, conv, outcaps, sink):
+        if None in (src, depay, dec, vq, conv, outcaps, sink):
             log.error('[gst-recv] could not instantiate all video recv elements')
             return False
 
@@ -117,21 +141,25 @@ class _VideoRecvPipeline:
         # ~200 KB socket buffer drops some, and the decoder then shows
         # corrupt frames until the next keyframe. (Capped by
         # net.core.rmem_max.)
-        src.set_property('buffer-size', VIDEO_RECV_BUFFER_BYTES)
+        src.set_property('buffer-size', video_recv_buffer_bytes(self._info.width, self._info.height))
         src.set_property('caps', Gst.Caps.from_string(
             f'application/x-rtp,media=video,clock-rate=90000,'
             f'encoding-name={codec.upper()},payload=96'))
 
         outcaps.set_property('caps', Gst.Caps.from_string('video/x-raw,format=BGR'))
 
-        sink.set_property('emit-signals', True)
-        sink.set_property('max-buffers',  2)
+        sink.set_property('emit-signals', False)  # pulled by our own thread (see the class docstring)
+        sink.set_property('max-buffers',  1)
         sink.set_property('drop',         True)
         sink.set_property('sync',         False)
-        sink.connect('new-sample', self._pull_frame,
-                     self._info.width, self._info.height)
+        self._sink = sink
 
-        for el in (src, depay, dec, conv, outcaps, sink):
+        vq.set_property('leaky', 2)  # downstream: drop the older decoded frame
+        vq.set_property('max-size-buffers', 1)
+        vq.set_property('max-size-bytes', 0)
+        vq.set_property('max-size-time', 0)
+
+        for el in (src, depay, dec, vq, conv, outcaps, sink):
             p.add(el)
 
         src.link(depay)
@@ -144,7 +172,8 @@ class _VideoRecvPipeline:
         else:
             depay.link(dec)
 
-        dec.link(conv)
+        dec.link(vq)
+        vq.link(conv)
         conv.link(outcaps)
         outcaps.link(sink)
 
@@ -153,7 +182,9 @@ class _VideoRecvPipeline:
             if not self._first_packet:
                 self._first_packet = True
                 log.info('[gst-recv] first RTP video packet received')
-            return Gst.PadProbeReturn.OK
+            # removed after the first packet: a Python probe on every packet takes the GIL in the socket
+            # thread, which is what let a busy brain stall the stream (2026-12-11)
+            return Gst.PadProbeReturn.REMOVE
         src.get_static_pad('src').add_probe(
             Gst.PadProbeType.BUFFER, _pkt_probe)
 
@@ -208,14 +239,11 @@ class _VideoRecvPipeline:
             log.warning('[gst-recv video] EOS')
         return Gst.BusSyncReply.DROP
 
-    def _pull_frame(self, sink, width, height) -> Gst.FlowReturn:
-        sample = sink.emit('pull-sample')
-        if sample is None:
-            return Gst.FlowReturn.ERROR
+    def _deliver(self, sample, width, height) -> None:
         buf = sample.get_buffer()
         ok, mapinfo = buf.map(Gst.MapFlags.READ)
         if not ok:
-            return Gst.FlowReturn.ERROR
+            return
         try:
             arr = np.frombuffer(mapinfo.data, dtype=np.uint8)
             if arr.size == width * height * 3:
@@ -227,7 +255,14 @@ class _VideoRecvPipeline:
             log.error(f'[gst-recv] frame callback error: {e}')
         finally:
             buf.unmap(mapinfo)
-        return Gst.FlowReturn.OK
+
+    def _pull_loop(self) -> None:
+        """Our thread, not GStreamer's: waits up to 50 ms for the newest decoded frame and delivers it."""
+        w, h = self._info.width, self._info.height
+        while self._pulling.is_set():
+            sample = self._sink.emit('try-pull-sample', self.PULL_TIMEOUT_MS * Gst.MSECOND)
+            if sample is not None:
+                self._deliver(sample, w, h)
 
     def play(self):
         if self._pipeline:
@@ -236,8 +271,17 @@ class _VideoRecvPipeline:
                 log.error(f'[{self.__class__.__name__}] failed to reach PLAYING')
             else:
                 log.info(f'[{self.__class__.__name__}] successfully transitioned to PLAYING.')
+                if self._puller is None:
+                    self._pulling.set()
+                    self._puller = threading.Thread(target=self._pull_loop, name='gst-video-pull',
+                                                    daemon=True)
+                    self._puller.start()
 
     def stop(self):
+        self._pulling.clear()
+        if self._puller is not None:
+            self._puller.join(timeout=1.0)
+            self._puller = None
         if self._pipeline:
             self._pipeline.set_state(Gst.State.NULL)
         self._pipeline = None
@@ -395,7 +439,9 @@ class _AudioRecvPipeline:
             if not self._first_packet:
                 self._first_packet = True
                 log.info('[gst-recv] first RTP audio packet received')
-            return Gst.PadProbeReturn.OK
+            # removed after the first packet: a Python probe on every packet takes the GIL in the socket
+            # thread, which is what let a busy brain stall the stream (2026-12-11)
+            return Gst.PadProbeReturn.REMOVE
 
         src.get_static_pad('src').add_probe(
             Gst.PadProbeType.BUFFER, _pkt_probe)
@@ -543,8 +589,11 @@ class GstReceiver:
                  direct_audio:       bool                                   = False,
                  audio_output_device: str                                   = 'default',
                  recv_audio_callback: Optional[Callable[[np.ndarray], None]] = None,
-                 play_locally: bool = False, channels: int = 1):
+                 play_locally: bool = False, channels: int = 1, video_in_process: bool = True):
+        """video_in_process: run the video pipeline in its own process (video_recv_process.py), so the
+        brain's GIL can never delay the socket or the decoder."""
         self._recv_image_callback = recv_img_callback
+        self._video_in_process    = video_in_process
         self._direct_audio        = direct_audio
         self._audio_device        = audio_output_device
         self._recv_audio_callback = recv_audio_callback
@@ -552,7 +601,7 @@ class GstReceiver:
         self._channels            = channels
 
         self._info:    Optional[GstStreamInfo]      = None
-        self._vpipe:   Optional[_VideoRecvPipeline] = None
+        self._vpipe = None  # _VideoRecvPipeline or VideoRecvProcess
         self._apipe:   Optional[_AudioRecvPipeline] = None
         self._root     = None
         self._glib_loop:   Optional[GLib.MainLoop]    = None
@@ -566,15 +615,22 @@ class GstReceiver:
         return {'GstStreamInfo': self.on_stream_info}
 
     def start(self):
-        self._glib_loop   = GLib.MainLoop()
-        self._glib_thread = threading.Thread(
-            target=self._glib_loop.run, daemon=True, name='gst-recv-glib')
-        self._glib_thread.start()
+        if self._glib_thread is None or not self._glib_thread.is_alive():  # one loop, not one per start()
+            self._glib_loop   = GLib.MainLoop()
+            self._glib_thread = threading.Thread(
+                target=self._glib_loop.run, daemon=True, name='gst-recv-glib')
+            self._glib_thread.start()
 
     def stop(self):
         self._stop_pipelines()
-        if self._glib_loop and self._glib_loop.is_running():
-            self._glib_loop.quit()
+        if self._glib_loop:
+            loop = self._glib_loop
+            loop.quit()
+            # if run() has not started yet, quit() is lost: queue one more for when it does
+            GLib.idle_add(lambda: loop.quit() or False)
+        if self._glib_thread is not None:
+            self._glib_thread.join(timeout=1.0)
+            self._glib_thread = None
         self._info = None
 
     def on_stream_info(self, hostname: str, obj: GstStreamInfo):
@@ -598,7 +654,11 @@ class GstReceiver:
         if self._recv_image_callback is not None and obj.video_codec:
             for dec_name in _video_decoder_candidates(obj.video_codec):
                 log.info(f'[gst-recv] trying video decoder: {dec_name}')
-                pipe = _VideoRecvPipeline(obj, dec_name, self._recv_image_callback)
+                if self._video_in_process:
+                    from robonet.gst_io.video_recv_process import VideoRecvProcess
+                    pipe = VideoRecvProcess(obj, dec_name, self._recv_image_callback)
+                else:
+                    pipe = _VideoRecvPipeline(obj, dec_name, self._recv_image_callback)
                 if not pipe.build():
                     log.warning(f'[gst-recv] {dec_name}: build failed, trying next')
                     continue
