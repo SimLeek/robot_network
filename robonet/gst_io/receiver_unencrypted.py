@@ -31,9 +31,11 @@ if TYPE_CHECKING:
 from robonet.buffers.buffer_objects import GstStreamInfo, GstStreamInfoAck
 from robonet.logging_setup import setup_logging
 
-# Room for a keyframe burst at the AI resolution (640x360: tens of KB), small enough that a stalled reader
-# cannot build seconds of stale video in the socket (4 MB held ~15-25 s of video on the sandbox, 2026-12-11).
-VIDEO_RECV_BUFFER_BYTES = 512 * 1024
+def video_recv_buffer_bytes(width: int, height: int) -> int:
+    """UDP receive buffer for a video stream: room for a keyframe burst (half a byte per pixel is several
+    times an H.264 keyframe), small enough that a stalled reader cannot hold seconds of stale video in the
+    socket (a fixed 4 MB held ~15-25 s of 640x360 video on the sandbox, 2026-12-11)."""
+    return max(256 * 1024, width * height // 2)
 
 log = setup_logging()
 
@@ -89,18 +91,22 @@ class _VideoRecvPipeline:
     udpsrc(x-rtp,pt=96) -> <rtpdepay> -> [h264/h265parse] -> <decoder>
         -> queue(leaky, 1 frame) -> videoconvert -> capsfilter(BGR) -> appsink
 
-    The leaky queue after the decoder puts the appsink callback (Python, so it waits for the GIL) on its own
-    thread: socket reading, depayloading and decoding never wait for it, and when it falls behind the queue
-    drops whole decoded frames, keeping the newest. Without it a busy brain thread blocked the streaming
-    thread, the socket backed up with stale packets, and the AI saw video 15-25 s old at a full frame rate
-    (2026-12-11). GIL: revisit in C++ (a native receiver handing frames to shared memory would not need
-    Python per frame at all).
+    No GStreamer thread ever runs Python: the appsink emits no signal, and a puller thread of ours takes the
+    newest frame (try-pull-sample) and calls on_frame. Python needs the GIL, so a streaming thread running a
+    Python callback (the old new-sample signal) stalled whenever the brain's main thread was busy; nothing
+    read the socket meanwhile, it backed up with stale packets, and the AI saw video 15-25 s old at a full
+    frame rate (2026-12-11). The appsink keeps one frame and the leaky queue after the decoder one more,
+    both dropping the older, so a slow consumer only skips frames. GIL: revisit in C++ (a native receiver
+    handing frames to shared memory would not need Python per frame at all).
     """
 
     def __init__(self, info: GstStreamInfo, dec_name: str,
                  on_frame: Callable[[np.ndarray], None]):
         self._info     = info
         self._dec_name = dec_name
+        self._sink: Optional[Gst.Element] = None
+        self._puller: Optional[threading.Thread] = None
+        self._pulling = threading.Event()
         self._on_frame = on_frame
         self._pipeline: Optional[Gst.Pipeline] = None
         self._first_packet = False
@@ -127,19 +133,18 @@ class _VideoRecvPipeline:
         # ~200 KB socket buffer drops some, and the decoder then shows
         # corrupt frames until the next keyframe. (Capped by
         # net.core.rmem_max.)
-        src.set_property('buffer-size', VIDEO_RECV_BUFFER_BYTES)
+        src.set_property('buffer-size', video_recv_buffer_bytes(self._info.width, self._info.height))
         src.set_property('caps', Gst.Caps.from_string(
             f'application/x-rtp,media=video,clock-rate=90000,'
             f'encoding-name={codec.upper()},payload=96'))
 
         outcaps.set_property('caps', Gst.Caps.from_string('video/x-raw,format=BGR'))
 
-        sink.set_property('emit-signals', True)
-        sink.set_property('max-buffers',  2)
+        sink.set_property('emit-signals', False)  # pulled by our own thread (see the class docstring)
+        sink.set_property('max-buffers',  1)
         sink.set_property('drop',         True)
         sink.set_property('sync',         False)
-        sink.connect('new-sample', self._pull_frame,
-                     self._info.width, self._info.height)
+        self._sink = sink
 
         vq.set_property('leaky', 2)  # downstream: drop the older decoded frame
         vq.set_property('max-size-buffers', 1)
@@ -224,14 +229,11 @@ class _VideoRecvPipeline:
             log.warning('[gst-recv video] EOS')
         return Gst.BusSyncReply.DROP
 
-    def _pull_frame(self, sink, width, height) -> Gst.FlowReturn:
-        sample = sink.emit('pull-sample')
-        if sample is None:
-            return Gst.FlowReturn.ERROR
+    def _deliver(self, sample, width, height) -> None:
         buf = sample.get_buffer()
         ok, mapinfo = buf.map(Gst.MapFlags.READ)
         if not ok:
-            return Gst.FlowReturn.ERROR
+            return
         try:
             arr = np.frombuffer(mapinfo.data, dtype=np.uint8)
             if arr.size == width * height * 3:
@@ -243,7 +245,14 @@ class _VideoRecvPipeline:
             log.error(f'[gst-recv] frame callback error: {e}')
         finally:
             buf.unmap(mapinfo)
-        return Gst.FlowReturn.OK
+
+    def _pull_loop(self) -> None:
+        """Our thread, not GStreamer's: waits up to 50 ms for the newest decoded frame and delivers it."""
+        w, h = self._info.width, self._info.height
+        while self._pulling.is_set():
+            sample = self._sink.emit('try-pull-sample', 50 * Gst.MSECOND)
+            if sample is not None:
+                self._deliver(sample, w, h)
 
     def play(self):
         if self._pipeline:
@@ -252,8 +261,17 @@ class _VideoRecvPipeline:
                 log.error(f'[{self.__class__.__name__}] failed to reach PLAYING')
             else:
                 log.info(f'[{self.__class__.__name__}] successfully transitioned to PLAYING.')
+                if self._puller is None:
+                    self._pulling.set()
+                    self._puller = threading.Thread(target=self._pull_loop, name='gst-video-pull',
+                                                    daemon=True)
+                    self._puller.start()
 
     def stop(self):
+        self._pulling.clear()
+        if self._puller is not None:
+            self._puller.join(timeout=1.0)
+            self._puller = None
         if self._pipeline:
             self._pipeline.set_state(Gst.State.NULL)
         self._pipeline = None
