@@ -71,8 +71,16 @@ class Monitor:
         }
 
     def write_once(self) -> dict:
-        st = self.snapshot()
-        img = self.root.ai.in_img if self.root.ai is not None else None
+        st, img = self.snapshot(), self._frame()
+        self._write(st, img)
+        return st
+
+    def _frame(self):
+        return self.root.ai.in_img if self.root.ai is not None else None
+
+    def _write(self, st: dict, img) -> None:
+        """PNG encode + file writes: run off the event loop by run() (on a slow disk they held up every
+        frame behind them, up to ~0.5 s)."""
         if img is not None:
             ok, png = cv2.imencode('.png', img)
             if ok:
@@ -81,12 +89,12 @@ class Monitor:
         brief = {k: v for k, v in st.items() if k != 'recent_actions'}
         with open(self.out / 'status.jsonl', 'a') as fh:
             fh.write(json.dumps(brief, default=str) + '\n')
-        return st
 
     async def run(self):
         while True:
             try:
-                self.write_once()
+                st, img = self.snapshot(), self._frame()  # on the loop: a consistent view of brain state
+                await asyncio.to_thread(self._write, st, img)
             except Exception as e:  # monitoring must never take the brain down
                 print(f'[monitor] write failed: {e}', flush=True)
             await asyncio.sleep(self.interval_s)

@@ -117,7 +117,11 @@ class RobonetAIClient(ABC):
         iteration regardless. Sends a heartbeat every
         heartbeat_interval_s so the brain side can tell this process
         is genuinely alive, not just still connected. Returns when
-        stop() is called or an on_robonet_shutdown event arrives."""
+        stop() is called or an on_robonet_shutdown event arrives.
+
+        Between iterations it waits for robonet's wake-up (sent on every
+        channel write) or a control message, at most poll_interval_s, so new
+        data is handled as it arrives rather than on the next poll."""
         self._running = True
         while self._running:
             if not self.bridge.connected and self._reconnect():
@@ -143,7 +147,8 @@ class RobonetAIClient(ABC):
                 self._last_heartbeat_sent = now
 
             self.on_tick()
-            time.sleep(poll_interval_s)
+            wait = getattr(self.bridge, 'wait', None)  # returns as soon as robonet writes a channel or sends a message
+            wait(poll_interval_s) if wait is not None else time.sleep(poll_interval_s)
 
     def _reconnect(self) -> bool:
         """The bridge connection dropped (the brain exited, e.g. restarted

@@ -102,6 +102,12 @@ class _VideoRecvPipeline:
     handing frames to shared memory would not need Python per frame at all).
     """
 
+    # try-pull-sample's wait: returns as soon as a frame is ready, so this only bounds how long stop()
+    # takes to be noticed. Measured on the sandbox (nvh264, 1080p30, 2 x 6 s per value, 2026-12-11):
+    # 1 / 5 / 25 / 50 / 100 ms gave frame age medians 17.5-25.8 ms and the same CPU per frame, with no
+    # order in the timeout -- two runs at one value differed more than the values did.
+    PULL_TIMEOUT_MS = 50
+
     def __init__(self, info: GstStreamInfo, dec_name: str,
                  on_frame: Callable[[np.ndarray], None]):
         self._info     = info
@@ -254,7 +260,7 @@ class _VideoRecvPipeline:
         """Our thread, not GStreamer's: waits up to 50 ms for the newest decoded frame and delivers it."""
         w, h = self._info.width, self._info.height
         while self._pulling.is_set():
-            sample = self._sink.emit('try-pull-sample', 50 * Gst.MSECOND)
+            sample = self._sink.emit('try-pull-sample', self.PULL_TIMEOUT_MS * Gst.MSECOND)
             if sample is not None:
                 self._deliver(sample, w, h)
 

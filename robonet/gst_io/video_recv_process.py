@@ -18,7 +18,6 @@ from __future__ import annotations
 import multiprocessing as mp
 import os
 import threading
-import time
 from types import SimpleNamespace
 from typing import Callable, Optional
 
@@ -29,17 +28,22 @@ from robonet.logging_setup import setup_logging
 
 log = setup_logging()
 
-_POLL_S = 0.002  # how often the brain-side thread checks for a new frame
+_STOP_CHECK_S = 0.5  # the brain-side thread waits this long at most for a frame before checking for stop
 
 
-def _child(fields: dict, dec_name: str, shm_name: str, capacity: int, ready, stop, parent: int) -> None:
+def _child(fields: dict, dec_name: str, shm_name: str, capacity: int, ready, stop, parent: int, frames) -> None:
     """Runs in the spawned process: the real pipeline, writing each decoded frame to shared memory. Ends
     when told to, or when its parent is gone: a brain killed by a signal skips multiprocessing's cleanup,
-    and an orphaned receiver kept the video port, so the next brain received nothing (2026-12-11)."""
+    and an orphaned receiver kept the video port, so the next brain received nothing (2026-12-11).
+    frames: a semaphore released after each write, which wakes the brain-side thread."""
     from robonet.gst_io.receiver_unencrypted import _VideoRecvPipeline
 
     ch = ShmemChannel(shm_name, capacity, create=False, label='video')
-    pipe = _VideoRecvPipeline(SimpleNamespace(**fields), dec_name, on_frame=lambda f: ch.write(f.tobytes()))
+    def on_frame(f):
+        ch.write(f.tobytes())
+        frames.release()
+
+    pipe = _VideoRecvPipeline(SimpleNamespace(**fields), dec_name, on_frame=on_frame)
     ok = pipe.build() and pipe.probe()
     ready.send(ok)
     if not ok:
@@ -72,6 +76,7 @@ class VideoRecvProcess:
         self._proc: Optional[mp.Process] = None
         self._ready = None
         self._stop = None
+        self._frames = None
         self._poller: Optional[threading.Thread] = None
         self._polling = threading.Event()
 
@@ -86,9 +91,10 @@ class VideoRecvProcess:
             self._ch = ShmemChannel(name, capacity, create=True, label='video')
         self._ready, child_end = ctx.Pipe(duplex=False)
         self._stop = ctx.Event()
+        self._frames = ctx.Semaphore(0)
         self._proc = ctx.Process(target=_child, name=f'gst-video-recv-{self._dec_name}', daemon=True,
                                  args=(self._fields, self._dec_name, name, capacity, child_end, self._stop,
-                                       os.getpid()))
+                                       os.getpid(), self._frames))
         self._proc.start()
         return True
 
@@ -106,9 +112,13 @@ class VideoRecvProcess:
     def _poll_loop(self) -> None:
         last = self._ch.write_count()
         while self._polling.is_set():
+            # blocks until the child wrote a frame (no sleep-polling: a poll interval is added latency)
+            if not self._frames.acquire(timeout=_STOP_CHECK_S):
+                continue
+            while self._frames.acquire(False):  # several written since: deliver only the newest
+                pass
             count = self._ch.write_count()
             if count == last:
-                time.sleep(_POLL_S)
                 continue
             data = self._ch.read()
             last = count

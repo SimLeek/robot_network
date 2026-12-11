@@ -3,7 +3,7 @@
 import asyncio
 import threading
 import time
-from typing import Tuple, Dict
+from typing import Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -64,6 +64,8 @@ class MenuSubSystem(SubSystem):
         self.root: 'ServerSystem' = None
         self.screen_lock = threading.Lock()
         self.last_img = np.zeros((self.out_res[1], self.out_res[0], 3), dtype=np.uint8)
+        self._loop: Optional[asyncio.AbstractEventLoop] = None  # set by send_frames_always; on_img wakes it
+        self._new_frame: Optional[asyncio.Event] = None
         self.last_audio = None
         self._logged_first_img = False
         self._logged_first_audio = False
@@ -258,7 +260,13 @@ class MenuSubSystem(SubSystem):
             self._menu.set_status(f'No endpoints - shutdown in {remaining}s')
 
     async def send_frames_always(self):
+        """Sends each received frame on as soon as it arrives (on_img wakes this loop), and re-sends
+        the last one at least every 1/fps, so the menu overlay still refreshes without video. A fixed
+        1/fps tick added up to a frame period of latency to every frame."""
+        self._new_frame = asyncio.Event()
+        self._loop = asyncio.get_running_loop()
         while self.is_running:
+            self._new_frame.clear()  # before reading last_img: a frame landing while this one is sent wakes the next wait
             t0 = time.time()
             img = self.last_img
             if img is not None:
@@ -283,9 +291,11 @@ class MenuSubSystem(SubSystem):
                 self.root.ai.update_frame(ai_img)
                 if self.last_audio is not None:
                     self.root.ai.update_audio(self.last_audio)
-            t1 = time.time()
-            t_remain = max(0.0, 1.0/self.fps - (t1-t0))
-            await asyncio.sleep(t_remain)
+            t_remain = max(0.0, 1.0 / self.fps - (time.time() - t0))
+            try:
+                await asyncio.wait_for(self._new_frame.wait(), t_remain)
+            except asyncio.TimeoutError:
+                pass
 
     def _with_cursor(self, img):
         """The AI's copy of the frame with a cursor drawn where the endpoint
@@ -322,6 +332,12 @@ class MenuSubSystem(SubSystem):
                 log.error("Received None image.")
             else:
                 self.last_img = img
+        loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._new_frame.set)
+            except RuntimeError:  # loop closed (shutting down)
+                pass
 
     def on_audio(self, aud:np.ndarray):
         if not self._logged_first_audio:

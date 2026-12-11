@@ -1,3 +1,4 @@
+import threading
 import time
 
 import cv2
@@ -184,12 +185,37 @@ def unwrap_topic_from_packet(server_aesgcm: 'AESGCM', raw: bytes):
     except Exception:
         return None, raw  # wrong key or corrupted -- pass raw through unchanged
 
+def _read_dish(dish_socket, loop, inbox: 'asyncio.Queue', stop: threading.Event, timeout_ms: int) -> None:
+    """Blocking reads of a DISH socket on this thread, each packet handed to the event loop's inbox.
+
+    Why not ``await dish_socket.recv()``: DISH is one of libzmq's thread-safe (draft) sockets, and the
+    descriptor pyzmq's asyncio wrapper watches for it reads as ready all the time, so the event loop
+    called its handler ~58,000 times a second with nothing to receive -- a whole core, and the GIL
+    taken from every other thread (the video poll thread waited up to ~30 ms per frame, 2026-12-11).
+    A blocking recv sleeps in libzmq until a packet arrives; timeout_ms only bounds how long a stop
+    takes to be noticed. Thread-safe sockets may be used from any thread, so a plain handle on the
+    same socket is enough."""
+    sock = zmq.Socket.shadow(dish_socket.underlying) if hasattr(dish_socket, 'underlying') else dish_socket
+    sock.rcvtimeo = timeout_ms
+    while not stop.is_set():
+        try:
+            msg = sock.recv(copy=False)
+        except zmq.Again:
+            continue
+        except zmq.ZMQError:
+            return  # socket closed
+        try:
+            loop.call_soon_threadsafe(inbox.put_nowait, msg.bytes)
+        except RuntimeError:
+            return  # event loop closed
+
+
 def receive_objs_encrypted(
     psk: bytes,
     obj_handlers: dict,
     unpack_obj_func: Callable,
     blank_callback: Optional[Callable] = None,
-    rcvtimeo: int = 10,
+    rcvtimeo: int = 100,
     server_psk: Optional[bytes] = None,
     topic: Optional[str] = None
 ):
@@ -199,6 +225,8 @@ def receive_objs_encrypted(
 
     server_psk:   if set, each packet has a topic prefix encrypted with
                   this key; the prefix is stripped before data decryption.
+    rcvtimeo:     ms the reader thread waits in one recv; only bounds how long
+                  stopping takes, packets are handed over as they arrive.
     """
     server_aesgcm = AESGCM(server_psk) if server_psk else None
     if topic is not None and server_aesgcm is None:
@@ -222,30 +250,26 @@ def receive_objs_encrypted(
 
     async def receive_some_obj(dish_socket):
         engine = SecureRadioEngine(psk, blank_callback)
+        # One queue for both sources: cleanup_loop puts finished (payload, uid) tuples here, the reader
+        # thread puts raw packets (bytes).
+        inbox = engine.completed_queue
         asyncio.create_task(engine.cleanup_loop())
-        while True:
-            # Drain the async-complete queue first
-            payload = None
-            try:
-                payload, _uid = engine.completed_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-
-            if payload is None:
-                try:
-                    msg = await dish_socket.recv(copy=False)
-                    raw = msg.bytes
-                    topic = None
+        stop = threading.Event()
+        threading.Thread(target=_read_dish, args=(dish_socket, asyncio.get_running_loop(), inbox, stop, rcvtimeo),
+                         name='radio-dish-recv', daemon=True).start()
+        try:
+            while True:
+                item = await inbox.get()
+                if isinstance(item, tuple):
+                    payload = item[0]
+                else:
+                    raw, topic = item, None
                     if server_aesgcm:
                         topic, raw = unwrap_topic_from_packet(server_aesgcm, raw)
                     payload, _uid = engine.process_raw_packet(raw, topic)
-                    dish_socket.rcvtimeo = rcvtimeo if payload else 0
-                except zmq.Again:
-                    await asyncio.sleep(0)
-                    continue
-
-            if payload:
-                _dispatch(payload)
-                await asyncio.sleep(0)
+                if payload:
+                    _dispatch(payload)
+        finally:
+            stop.set()
 
     return receive_some_obj

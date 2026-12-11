@@ -135,7 +135,6 @@ class RobotRadio:
             sock.setsockopt(zmq.CONFLATE, 1)
         self._radio.setsockopt(zmq.SNDHWM, 15)
         self._dish.setsockopt(zmq.RCVHWM, 15)
-        self._dish.rcvtimeo = 1
 
         our_port = settings["our_port"]
         their_port = settings["their_port"]
@@ -283,7 +282,6 @@ class RobotRadio:
             server_psk=self._server_psk,
             obj_handlers=all_handlers,
             unpack_obj_func=unpack_obj,
-            rcvtimeo=1,
         )(self._dish)
 
     def async_loops(self) -> list:
