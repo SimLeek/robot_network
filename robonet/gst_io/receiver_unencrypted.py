@@ -51,7 +51,9 @@ def _video_decoder_candidates(codec: str) -> list[str]:
         'vp8':  ['nvvp8dec',   'vaapivp8dec',   'v4l2vp8dec',   'vp8dec',  'avdec_vp8'],
         'vp9':  ['nvvp9dec',   'vaapivp9dec',   'v4l2vp9dec',   'vp9dec',  'avdec_vp9'],
     }.get(codec, [f'avdec_{codec}'])
-    found = [name for name in ordered if _has(name)]
+    from robonet.gst_io.codec_bench import ordered_by_bench
+
+    found = ordered_by_bench([name for name in ordered if _has(name)], 'decoder')  # fastest first if benched
     if not found:
         log.warning(f'[gst-recv] no video decoder found for codec {codec!r}')
     else:
@@ -607,15 +609,22 @@ class GstReceiver:
         return {'GstStreamInfo': self.on_stream_info}
 
     def start(self):
-        self._glib_loop   = GLib.MainLoop()
-        self._glib_thread = threading.Thread(
-            target=self._glib_loop.run, daemon=True, name='gst-recv-glib')
-        self._glib_thread.start()
+        if self._glib_thread is None or not self._glib_thread.is_alive():  # one loop, not one per start()
+            self._glib_loop   = GLib.MainLoop()
+            self._glib_thread = threading.Thread(
+                target=self._glib_loop.run, daemon=True, name='gst-recv-glib')
+            self._glib_thread.start()
 
     def stop(self):
         self._stop_pipelines()
-        if self._glib_loop and self._glib_loop.is_running():
-            self._glib_loop.quit()
+        if self._glib_loop:
+            loop = self._glib_loop
+            loop.quit()
+            # if run() has not started yet, quit() is lost: queue one more for when it does
+            GLib.idle_add(lambda: loop.quit() or False)
+        if self._glib_thread is not None:
+            self._glib_thread.join(timeout=1.0)
+            self._glib_thread = None
         self._info = None
 
     def on_stream_info(self, hostname: str, obj: GstStreamInfo):

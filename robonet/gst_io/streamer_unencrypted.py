@@ -89,7 +89,9 @@ def _video_encoder_candidates() -> list:
         ('vp8enc',       'vp8'),
         ('x264enc',      'h264'),
     ]
-    found = [(n, c) for n, c in ordered if _has(n)]
+    from robonet.gst_io.codec_bench import ordered_by_bench
+
+    found = ordered_by_bench([(n, c) for n, c in ordered if _has(n)], 'encoder')  # fastest first if benched
     if not found:
         log.warning('[gst] no video encoder found in GStreamer registry')
     else:
@@ -133,6 +135,36 @@ def _apply_bitrate(enc: Gst.Element, enc_name: str, bitrate: int):
         enc.set_property('bitrate', bitrate)
     else:
         log.warning(f'[gst] _apply_bitrate: no mapping for {enc_name!r}, skipping')
+
+
+def configure_video_encoder(enc: Gst.Element, enc_name: str, fps: int, bitrate: int) -> None:
+    """The sender's low-latency encoder settings (shared with codec_bench, so a benchmark measures what
+    robonet streams with)."""
+    _apply_bitrate(enc, enc_name, bitrate)
+    # x264enc's defaults buffer 40+ frames of rc-lookahead plus
+    # B-frame reordering -- well over a second of latency at 30fps
+    # before a single packet leaves the machine.
+    if enc_name == 'x264enc':
+        enc.set_property('tune', 'zerolatency')
+        enc.set_property('speed-preset', 'ultrafast')
+        enc.set_property('key-int-max', max(1, int(fps)) * 2)
+    elif enc_name in ('nvh264enc', 'nvh265enc'):
+        try:
+            enc.set_property('zerolatency', True)
+        except TypeError:
+            pass  # property availability varies across plugin versions
+    elif enc_name == 'vp8enc':
+        enc.set_property('deadline', 1)       # realtime
+        enc.set_property('lag-in-frames', 0)  # no look-ahead buffering
+    # A keyframe every second: a lost packet corrupts the picture
+    # only until the next one (defaults are 75-90 frames).
+    if enc_name in ('nvh264enc', 'nvh265enc', 'openh264enc'):
+        try:
+            enc.set_property('gop-size', max(1, int(fps)))
+        except TypeError:
+            pass
+    elif enc_name == 'vp8enc':
+        enc.set_property('keyframe-max-dist', max(1, int(fps)))
 
 
 def _rtp_pay_name(codec: str) -> str:
@@ -204,7 +236,7 @@ class _VideoPipeline:
         pay.set_property('pt', 96)
         if self._video_codec == 'h264':
             pay.set_property('config-interval', 1)
-        _apply_bitrate(enc, self._enc_name, self._bitrate)
+        configure_video_encoder(enc, self._enc_name, self._fps, self._bitrate)
         # Anti-congestion: if the encoder or network can't keep up,
         # drop stale frames AT THE SOURCE instead of letting a backlog
         # build -- a backlog is exactly the "receiver drawing
@@ -213,25 +245,6 @@ class _VideoPipeline:
         vq.set_property('max-size-buffers', 1)
         vq.set_property('max-size-bytes', 0)
         vq.set_property('max-size-time', 0)
-        # x264enc's defaults buffer 40+ frames of rc-lookahead plus
-        # B-frame reordering -- well over a second of latency at 30fps
-        # before a single packet leaves the machine.
-        if self._enc_name == 'x264enc':
-            enc.set_property('tune', 'zerolatency')
-            enc.set_property('speed-preset', 'ultrafast')
-            enc.set_property('key-int-max', max(1, int(self._fps)) * 2)
-        elif self._enc_name in ('nvh264enc', 'nvh265enc'):
-            try:
-                enc.set_property('zerolatency', True)
-            except TypeError:
-                pass  # property availability varies across plugin versions
-        # A keyframe every second: a lost packet corrupts the picture
-        # only until the next one (defaults are 75-90 frames).
-        if self._enc_name in ('nvh264enc', 'nvh265enc', 'openh264enc'):
-            try:
-                enc.set_property('gop-size', max(1, int(self._fps)))
-            except TypeError:
-                pass
         sink.set_property('host', self._receiver_ip)
         sink.set_property('port', self._port)
         sink.set_property('sync', False)
@@ -732,6 +745,12 @@ class GstSender:
         self._announce_task: Optional[asyncio.Task]     = None
         self._glib_loop:     Optional[GLib.MainLoop]    = None
         self._glib_thread:   Optional[threading.Thread] = None
+        # pipeline startup runs on its own thread (building and probing encoders blocks for seconds; on the
+        # event loop it once stalled the endpoint past the 30 s liveness limit, 2026-12-11); the lock only
+        # covers installing / stopping finished pipelines
+        self._pipe_lock = threading.Lock()
+        self._starter: Optional[threading.Thread] = None
+        self._stopped = False
 
     def setup(self, root: Union['RobotNode', 'ServerSystem'], receiver_ip: str):
         self._root        = root
@@ -743,22 +762,33 @@ class GstSender:
 
     def start(self):
         self._acked       = False
-        self._glib_loop   = GLib.MainLoop()
-        self._glib_thread = threading.Thread(
-            target=self._glib_loop.run, daemon=True, name='gst-glib')
-        self._glib_thread.start()
+        self._stopped     = False
+        if self._glib_thread is None or not self._glib_thread.is_alive():  # one loop, not one per start()
+            self._glib_loop   = GLib.MainLoop()
+            self._glib_thread = threading.Thread(
+                target=self._glib_loop.run, daemon=True, name='gst-glib')
+            self._glib_thread.start()
         self._announce_task = self._root.loop.create_task(self._announce_loop())
 
     def stop(self):
         if self._announce_task:
             self._announce_task.cancel()
             self._announce_task = None
-        if self._vpipe:
-            self._vpipe.stop()
-        if self._apipe:
-            self._apipe.stop()
-        if self._glib_loop and self._glib_loop.is_running():
-            self._glib_loop.quit()
+        with self._pipe_lock:
+            self._stopped = True  # a pipeline the starter finishes after this is stopped, not installed
+            if self._vpipe:
+                self._vpipe.stop()
+            if self._apipe:
+                self._apipe.stop()
+            self._vpipe = self._apipe = None
+        if self._glib_loop:
+            loop = self._glib_loop
+            loop.quit()
+            # if run() has not started yet, quit() is lost: queue one more for when it does
+            GLib.idle_add(lambda: loop.quit() or False)
+        if self._glib_thread is not None:
+            self._glib_thread.join(timeout=1.0)
+            self._glib_thread = None
 
     def _make_stream_info(self) -> GstStreamInfo:
         return GstStreamInfo(
@@ -786,12 +816,27 @@ class GstSender:
             return
         log.info('[gst] stream acked -- starting pipelines')
         self._acked = True
+        self._starter = threading.Thread(target=self._start_pipelines, daemon=True, name='gst-start')
+        self._starter.start()
 
+    def _install(self, attr: str, pipe) -> bool:
+        """Install a started pipeline as self.<attr>, unless stop() came first (then stop it)."""
+        with self._pipe_lock:
+            if self._stopped:
+                pipe.stop()
+                return False
+            setattr(self, attr, pipe)
+            return True
+
+    def _start_pipelines(self) -> None:
+        """The starter thread: build, probe and start the video then the audio pipeline."""
         if self._src_device and self._receiver_ip and self._video_candidates:
             log.info(f'[gst] video send -> {self._receiver_ip}:{self._video_port} from {self._src_device}')
-            self._vpipe = self._start_video_pipeline()
-            if self._vpipe is None:
+            pipe = self._start_video_pipeline()
+            if pipe is None:
                 log.error('[gst] all video encoders failed probe -- no video will be sent')
+            elif not self._install('_vpipe', pipe):
+                return
         else:
             log.info(f'[gst] skipping video pipeline '
                      f'(candidates={[n for n,_ in self._video_candidates]}, '
@@ -799,9 +844,11 @@ class GstSender:
 
         if self._receiver_ip and self._audio_candidates:
             log.info(f'[gst] audio send -> {self._receiver_ip}:{self._audio_port} from {self._mic_device}')
-            self._apipe = self._start_audio_pipeline()
-            if self._apipe is None:
+            pipe = self._start_audio_pipeline()
+            if pipe is None:
                 log.error('[gst] all audio encoders failed probe -- no audio will be sent')
+            else:
+                self._install('_apipe', pipe)
         else:
             log.info(f'[gst] skipping audio pipeline '
                      f'(candidates={[n for n,_ in self._audio_candidates]}, '

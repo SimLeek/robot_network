@@ -141,5 +141,42 @@ class TestSlowConsumerGetsFreshVideo(unittest.TestCase):
         self.assertFalse(glob.glob(f'/dev/shm/robonet_vrecv_*_{PORT + 1}'))
 
 
+    def test_the_receiver_process_exits_and_frees_its_port_when_its_parent_dies(self):
+        """A brain killed by a signal skips multiprocessing's cleanup; the receiver must not outlive it."""
+        import glob
+        import os
+        import signal
+        import subprocess
+        import sys
+        port = PORT + 2
+        code = ("import sys, time; from unittest.mock import MagicMock; "
+                "from robonet.gst_io.video_recv_process import VideoRecvProcess\n"
+                "if __name__ == '__main__':\n"
+                f"    info = MagicMock(video_codec='vp8', video_port={port}, width={W}, height={H})\n"
+                "    r = VideoRecvProcess(info, 'vp8dec', lambda f: None)\n"
+                "    assert r.build() and r.probe(); r.play()\n"
+                "    print('PID', r._proc.pid, flush=True); time.sleep(60)\n")
+        parent = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, text=True,
+                                  env=dict(os.environ, PYTHONPATH=os.getcwd()))
+        line = ''
+        while not line.startswith('PID '):  # robonet logs to stdout too
+            line = parent.stdout.readline()
+            self.assertTrue(line, 'the parent ended before starting the receiver')
+        child = int(line.split()[1])
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(child, signal.SIGKILL)
+            self.fail('the receiver process outlived its parent')
+        self.assertFalse(glob.glob(f'/dev/shm/robonet_vrecv_*_{port}'))
+
+
 if __name__ == '__main__':
     unittest.main()

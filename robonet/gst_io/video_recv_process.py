@@ -32,8 +32,10 @@ log = setup_logging()
 _POLL_S = 0.002  # how often the brain-side thread checks for a new frame
 
 
-def _child(fields: dict, dec_name: str, shm_name: str, capacity: int, ready, stop) -> None:
-    """Runs in the spawned process: the real pipeline, writing each decoded frame to shared memory."""
+def _child(fields: dict, dec_name: str, shm_name: str, capacity: int, ready, stop, parent: int) -> None:
+    """Runs in the spawned process: the real pipeline, writing each decoded frame to shared memory. Ends
+    when told to, or when its parent is gone: a brain killed by a signal skips multiprocessing's cleanup,
+    and an orphaned receiver kept the video port, so the next brain received nothing (2026-12-11)."""
     from robonet.gst_io.receiver_unencrypted import _VideoRecvPipeline
 
     ch = ShmemChannel(shm_name, capacity, create=False, label='video')
@@ -44,9 +46,18 @@ def _child(fields: dict, dec_name: str, shm_name: str, capacity: int, ready, sto
         ch.close()
         return
     pipe.play()
-    stop.wait()
+    orphaned = False
+    while not stop.wait(0.5):
+        if os.getppid() != parent:
+            orphaned = True
+            break
     pipe.stop()
-    ch.close()
+    if orphaned:  # nobody else will remove the segment
+        ch.unlink()
+    try:
+        ch.close()
+    except BufferError:  # a frame view still alive at exit; the process is ending anyway
+        pass
 
 
 class VideoRecvProcess:
@@ -76,7 +87,8 @@ class VideoRecvProcess:
         self._ready, child_end = ctx.Pipe(duplex=False)
         self._stop = ctx.Event()
         self._proc = ctx.Process(target=_child, name=f'gst-video-recv-{self._dec_name}', daemon=True,
-                                 args=(self._fields, self._dec_name, name, capacity, child_end, self._stop))
+                                 args=(self._fields, self._dec_name, name, capacity, child_end, self._stop,
+                                       os.getpid()))
         self._proc.start()
         return True
 
