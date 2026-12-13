@@ -119,11 +119,14 @@ class CamMicSpkRobotHardware(RobotHardware, ABC):
         with open(settings["psk_file"], "rb") as f:
             psk = f.read()
 
+        # cam_res: what the camera captures (make sure it has it); video_send_res: that, or shrunk
+        # before encoding
+        send_w, send_h = settings_.video_send_size(*settings['cam_res'])
         self._gst_sender = GstSender(src_device=camera,
                                      mic_device=mic,
                                      sample_rate=48000,
-                                     width=settings['cam_res'][0],  # make sure the camera actually has these
-                                     height=settings['cam_res'][1],
+                                     width=send_w,
+                                     height=send_h,
                                      fps=settings['cam_fps'])
         self._gst_receiver = GstReceiver(recv_img_callback=None,
                                          direct_audio=True,  # <- gst will play received audio directly to speaker
@@ -184,11 +187,13 @@ class MultiAVRobotHardware(RobotHardware, ABC):
         mic_device     = self._audio_inputs.get(self._active_audio_in, 'default')
         speaker_device = self._audio_outputs.get(self._active_audio_out)
 
+        if width is None or height is None:  # a camera: its capture size, or smaller per video_send_res
+            width, height = settings_.video_send_size(*settings['cam_res'])
         self._gst_sender = GstSender(src_device=video_device,
                                      mic_device=mic_device,
                                      sample_rate=sample_rate,
-                                     width=width if width is not None else settings['cam_res'][0],
-                                     height=height if height is not None else settings['cam_res'][1],
+                                     width=width,
+                                     height=height,
                                      fps=fps if fps is not None else settings['cam_fps'])
         self._gst_receiver = GstReceiver(recv_img_callback=None,
                                          direct_audio=True,

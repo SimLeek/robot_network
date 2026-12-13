@@ -28,7 +28,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from multiprocessing.connection import Listener, Client, Connection
+from multiprocessing.connection import Listener, Client, Connection, wait as wait_ready
 from typing import Any, Dict, Optional
 
 from robonet.bridge.shmem_channel import ShmemChannel
@@ -79,6 +79,12 @@ class BridgeServer:
         self.ai_alive_at: Optional[float] = None    # last heartbeat received from the AI side
         self.ai_wants_control: Optional[str] = None  # last 'ai'/'human' preference reported by the AI side
         self._sticky: Dict[str, Any] = {}  # key -> last message, replayed to every newly-connected AI
+        # Wake-up datagrams: after each channel write, one byte to the port the AI side announced
+        # ('wake_port'), so it can block until new data instead of polling. UDP and non-blocking, so
+        # an AI that stops reading can never make a channel write wait.
+        self._wake_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._wake_sock.setblocking(False)
+        self._wake_addr: Optional[tuple] = None
 
     def create_channel(self, name: str, capacity_bytes: int, label: str) -> ShmemChannel:
         """Creates (or recreates) a named shared memory channel this
@@ -108,6 +114,15 @@ class BridgeServer:
             # it was resized) only saw the old handshake -- re-announce.
             self.send({'event': 'channels', 'channels': self.channel_specs()})
         ch.write(data)
+        self._wake()
+
+    def _wake(self) -> None:
+        addr = self._wake_addr
+        if addr is not None:
+            try:
+                self._wake_sock.sendto(b'w', addr)
+            except OSError:  # buffer full (the AI isn't reading) or nobody listening: the data is in the channel anyway
+                pass
 
     def channel_specs(self) -> list:
         return [ChannelSpec(ch.name, ch.capacity_bytes, ch.label) for ch in self.channels.values()]
@@ -158,9 +173,14 @@ class BridgeServer:
                 continue  # the AI process vanished before the handshake even landed -- fine, loop and wait for the next one
             log.info('[bridge] AI process connected')
             self._pump_until_disconnect(conn)
+            self._wake_addr = None
             with self._conn_lock:
                 if self._conn is conn:
                     self._conn = None
+            try:
+                conn.close()  # after the pump drained its input (a plain close, not a reset)
+            except OSError:
+                pass
             log.info('[bridge] AI process disconnected')
 
     def _pump_until_disconnect(self, conn: Connection) -> None:
@@ -178,8 +198,18 @@ class BridgeServer:
                 msg = conn.recv()
             except (OSError, EOFError):
                 return
+            if isinstance(msg, dict) and msg.get('event') == 'wake_port':  # bridge plumbing, not for recv()
+                self._wake_addr = ('127.0.0.1', int(msg['port']))
+                continue
             self._observe_ai_status(msg)
             self._inbox.put(msg)
+        # Stopping: read whatever the AI sent last. Closing a TCP socket with unread input resets the
+        # connection, and the AI would then lose what we sent just before (the shutdown event).
+        try:
+            while conn.poll(0):
+                conn.recv_bytes()
+        except (OSError, EOFError):
+            pass
 
     def _observe_ai_status(self, msg: Any) -> None:
         """Recognizes the AI side's own status messages and updates
@@ -268,14 +298,7 @@ class BridgeServer:
             return
         self._stopped = True
         self.send({'event': 'shutdown'})  # best-effort -- send() already no-ops safely if nothing's connected
-        self._stop_event.set()
-        with self._conn_lock:
-            conn, self._conn = self._conn, None
-        if conn is not None:
-            try:
-                conn.close()
-            except OSError:
-                pass
+        self._stop_event.set()  # the pump thread drains the connection's input and returns (<= 0.2 s)
         if self._listener is not None:
             # close() alone doesn't wake a thread blocked in accept() on
             # Linux; shutting the listening socket down does.
@@ -291,6 +314,15 @@ class BridgeServer:
                 pass
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=2.0)
+        with self._conn_lock:  # closed after the pump drained it (see _pump_until_disconnect)
+            conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self._wake_addr = None
+        self._wake_sock.close()
         for ch in self.channels.values():
             ch.close()
             ch.unlink()
@@ -308,6 +340,7 @@ class BridgeClient:
         self._conn: Optional[Connection] = None
         self.channels: Dict[str, ShmemChannel] = {}   # keyed by label
         self._specs: Dict[str, ChannelSpec] = {}      # keyed by label
+        self._wake: Optional[socket.socket] = None    # receives the server's per-write wake-up bytes
 
     def connect(self, retry_interval_s: float = 0.5, timeout_s: Optional[float] = None) -> bool:
         """Retries until the robonet/brain process is listening (it
@@ -332,7 +365,31 @@ class BridgeClient:
             return False
 
         self.attach(handshake.get('channels', []))
+        if self._wake is None:
+            self._wake = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._wake.bind(('127.0.0.1', 0))
+            self._wake.setblocking(False)
+        self.send({'event': 'wake_port', 'port': self._wake.getsockname()[1]})  # older brains ignore it
         return True
+
+    def wait(self, timeout_s: float) -> None:
+        """Blocks until the server wrote a channel or sent a message, or timeout_s passes -- what a
+        reader loop does instead of sleeping between polls. Drains the wake-up bytes; the caller then
+        reads channels / recv() as usual."""
+        ready = [c for c in (self._conn, self._wake) if c is not None]
+        if not ready:
+            time.sleep(timeout_s)
+            return
+        try:
+            wait_ready(ready, timeout_s)
+        except OSError:
+            time.sleep(timeout_s)
+        if self._wake is not None:
+            try:
+                while self._wake.recv(64):
+                    pass
+            except OSError:  # BlockingIOError: drained
+                pass
 
     def attach(self, specs) -> None:
         """Attach to every channel in specs, re-attaching any whose
@@ -383,6 +440,9 @@ class BridgeClient:
         return self._conn is not None
 
     def close(self) -> None:
+        if self._wake is not None:
+            self._wake.close()
+            self._wake = None
         for ch in self.channels.values():
             ch.close()  # the AI side attaches, never owns -- never unlink()
         if self._conn is not None:

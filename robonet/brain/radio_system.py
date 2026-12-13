@@ -130,7 +130,6 @@ class RadioSubSystem(SubSystem):
             sock.setsockopt(zmq.CONFLATE, 1)
         self.radio.setsockopt(zmq.SNDHWM, 15)
         self.dish.setsockopt(zmq.RCVHWM, 15)
-        self.dish.rcvtimeo = 1
         self.dish.bind(f'udp://0.0.0.0:{self._our_port}')
         self.dish.join('direct')
 
@@ -534,7 +533,6 @@ class RadioSubSystem(SubSystem):
                 psk=self.psk,
                 obj_handlers=self._live_handlers,
                 unpack_obj_func=unpack_obj,
-                rcvtimeo=1,
                 server_psk=self.server_psk,
             )(self.dish),
         ]

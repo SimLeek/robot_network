@@ -73,6 +73,27 @@ class TestDesktopHwConstruction(unittest.TestCase):
         self.assertEqual(hw2._gst_sender._width, 2560)
         self.assertEqual(hw2._gst_sender._height, 1440)
 
+    def test_shrinks_before_encoding_when_video_send_res_is_a_size(self):
+        self._settings['video_send_res'] = [640, 360]
+        with patch('robonet.endpoint.desktop_hardware.pyautogui', self._mock_pyautogui(2560, 1440)):
+            from robonet.endpoint.desktop_hardware import DesktopHw
+            with patch('robonet.endpoint.desktop_hardware.find_camera_devices', return_value=[]), \
+                 patch('robonet.endpoint.desktop_hardware.get_first_speaker_device', return_value='hw:0,0'):
+                hw2 = DesktopHw()
+        self.assertEqual((hw2._gst_sender._width, hw2._gst_sender._height), (640, 360))
+
+    def test_refuses_to_start_when_video_send_res_is_unset(self):
+        from robonet.endpoint.settings import VideoSendResNotSet
+        self._settings['video_send_res'] = None
+        with patch('robonet.endpoint.desktop_hardware.pyautogui', self._mock_pyautogui(2560, 1440)):
+            from robonet.endpoint.desktop_hardware import DesktopHw
+            with patch('robonet.endpoint.desktop_hardware.find_camera_devices', return_value=[]), \
+                 patch('robonet.endpoint.desktop_hardware.get_first_speaker_device', return_value='hw:0,0'):
+                with self.assertRaises(VideoSendResNotSet) as cm:
+                    DesktopHw()
+        self.assertIn('native', str(cm.exception))
+        self.assertIn('--compare-shrink', str(cm.exception))
+
     def test_construction_uses_desktop_audio_mix_directly(self):
         from robonet.gst_io.streamer_unencrypted import AUDIO_SOURCE_DESKTOP_MIX
         orig = self._settings['desktop_audio_include_mic']

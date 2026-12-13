@@ -9,6 +9,7 @@ is pure standard library and runs fine in a sandbox.
 
 import multiprocessing as mp
 import os
+import threading
 import time
 import unittest
 import uuid
@@ -584,3 +585,59 @@ class TestStopIsIdempotent(unittest.TestCase):
         server.stop()
         server.stop()
         server.stop()  # must not raise
+
+
+class TestWakeUp(unittest.TestCase):
+    """The client blocks in wait() until the server writes a channel, instead of polling."""
+
+    def test_wait_returns_on_a_channel_write_not_the_timeout(self):
+        address = _unique_address()
+        server = _make_server(address)
+        try:
+            client = BridgeClient(address=address)
+            client.connect(timeout_s=10.0)
+            self.assertTrue(_wait_for(lambda: server._wake_addr is not None))
+            while client.recv(timeout_s=0.2) is not None:  # drain the handshake events
+                pass
+            lags = []
+            for i in range(10):
+                threading.Timer(0.05, server.write_channel, args=('video_ch', 'video', bytes([i]) * 16)).start()
+                t0 = time.perf_counter()
+                client.wait(2.0)
+                lags.append(time.perf_counter() - t0)
+                self.assertEqual(client.channels['video'].read(), bytes([i]) * 16)
+            self.assertLess(max(lags), 0.5, lags)  # woke on the write (~0.05 s), not the 2 s timeout
+            client.close()
+        finally:
+            server.stop()
+
+    def test_wake_port_is_not_delivered_as_a_message(self):
+        address = _unique_address()
+        server = _make_server(address)
+        try:
+            client = BridgeClient(address=address)
+            client.connect(timeout_s=10.0)
+            client.send('mine')
+            msg = None
+            t_end = time.time() + 5
+            while msg is None and time.time() < t_end:
+                msg = server.recv(timeout_s=0.1)
+            self.assertEqual(msg, 'mine')
+            client.close()
+        finally:
+            server.stop()
+
+    def test_a_client_that_stops_reading_never_blocks_writes(self):
+        address = _unique_address()
+        server = _make_server(address)
+        try:
+            client = BridgeClient(address=address)
+            client.connect(timeout_s=10.0)
+            self.assertTrue(_wait_for(lambda: server._wake_addr is not None))
+            t0 = time.perf_counter()
+            for _ in range(200_000):  # far more wake-ups than a socket buffer holds; nobody reads them
+                server.write_channel('video_ch', 'video', b'x' * 16)
+            self.assertLess(time.perf_counter() - t0, 20.0)
+            client.close()
+        finally:
+            server.stop()

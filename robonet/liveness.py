@@ -50,6 +50,8 @@ def start(name: str, stall_s: float = 30.0, beat_s: float = 0.5,
             if time.monotonic() >= armed_at and idle > stall_s:
                 log.critical(f'[liveness] {name}: event loop has not run for {idle:.1f}s; '
                              f'thread stacks follow, then exit {STALL_EXIT_CODE}')
+                from robonet.logging_setup import flush_logging
+                flush_logging(2.0)  # log calls only queue records; write them before exiting
                 for h in logging.getLogger().handlers + log.handlers:
                     try:
                         h.flush()

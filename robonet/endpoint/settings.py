@@ -46,9 +46,42 @@ _SETTINGS: dict[str, Any] = {
     # default source delivers nothing (e.g. an unplugged analog input) --
     # it starves the mixer and the stream goes silent.
     "desktop_audio_include_mic": True,
+
+    # Where video is shrunk, which depends on the machine, so there is no default and the endpoint
+    # refuses to start until it is set (VideoSendResNotSet):
+    #   "native" -- send the full capture size (desktop: the screen; camera: cam_res); the brain
+    #               shrinks after decoding. Costs encode/decode/transfer time on every frame, keeps
+    #               full detail for zoom/pan.
+    #   [w, h]   -- shrink before encoding (cheap on most machines, and the AI only sees ai_res anyway);
+    #               zoom/pan then only has [w, h] of detail.
+    # Measure both on the endpoint machine: python -m robonet.gst_io.codec_bench --compare-shrink
+    "video_send_res": None,
 }
 
 _DEFAULT_PATH = Path.home() / ".robotar" / "settings.json"
+
+
+class VideoSendResNotSet(RuntimeError):
+    pass
+
+
+def video_send_size(native_w: int, native_h: int, value=None) -> tuple:
+    """The (width, height) to send video at, from settings['video_send_res'] (or value): 'native' ->
+    (native_w, native_h); [w, h] -> that. Raises VideoSendResNotSet when it is unset -- where to
+    shrink is a per-machine setup choice, not something to default."""
+    v = get()["video_send_res"] if value is None else value
+    if v is None:
+        raise VideoSendResNotSet(
+            f"settings 'video_send_res' is not set ({_DEFAULT_PATH}). Choose where video is shrunk: "
+            f"\"native\" sends the full {native_w}x{native_h} and the brain shrinks it after decoding "
+            f"(full detail for zoom/pan, more encode/decode/transfer per frame); [w, h] such as [640, 360] "
+            f"shrinks before encoding (much cheaper per frame; zoom/pan then only has w x h of detail). "
+            f"Measure both on this machine: python -m robonet.gst_io.codec_bench --compare-shrink")
+    if v == "native":
+        return int(native_w), int(native_h)
+    w, h = v
+    return int(w), int(h)
+
 
 class Settings:
     def __init__(self, path: Path = _DEFAULT_PATH):
