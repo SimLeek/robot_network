@@ -102,6 +102,20 @@ class TestAIActions(unittest.TestCase):
         ai.handle_bridge_message({'event': 'key', 'key': 'a', 'pressed': True})
         self.assertEqual(desk.input_source, 'ai')
 
+    def test_a_gap_in_ai_input_is_logged_with_its_length(self):
+        ai, desk, root = _ai_with_desktop()
+        ai.handle_bridge_message({'event': 'want_control', 'value': 'ai'})
+        ai._apply_control()
+        ai.handle_bridge_message({'event': 'key', 'key': 'w', 'pressed': True})
+        ai._last_action_t -= ai.ai_timeout_s + 1
+        with self.assertLogs(level='WARNING') as cm:
+            ai._apply_control()
+        self.assertIn('no AI input', cm.output[0])
+        self.assertEqual(desk.input_source, 'ai')
+        with self.assertLogs(level='INFO') as cm:
+            ai.handle_bridge_message({'event': 'key', 'key': 'w', 'pressed': False})
+        self.assertIn('AI input back after', cm.output[0])
+
     def test_a_disconnected_ai_releases_its_keys_and_returns_control(self):
         ai, desk, root = _ai_with_desktop()
         ai.handle_bridge_message({'event': 'want_control', 'value': 'ai'})

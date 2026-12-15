@@ -53,6 +53,11 @@ class AISubSystem(SubSystem):
         # pause) used to hand control to the human for good, since the AI asks for it only once.
         self.ai_timeout_s = 5.0
         self._ai_silent = False
+        self._ai_silent_since = 0.0
+        # No AI action for ai_timeout_s while it has control is logged too (and how long it lasted when
+        # actions resume): it says whether the AI is acting, not only whether its process is alive.
+        self._last_action_t = None
+        self._ai_idle = False
         self._ai_held_keys: set = set()
         self._ai_held_buttons: set = set()
         self._notified_sub = None
@@ -113,6 +118,11 @@ class AISubSystem(SubSystem):
         return sub if isinstance(sub, DesktopSubSystem) else None
 
     def _record(self, msg):
+        now = time.time()
+        if self._ai_idle:
+            self._ai_idle = False
+            log.info(f'[ai] AI input back after {now - self._last_action_t:.1f} s without any')
+        self._last_action_t = now
         self.action_counts[msg.get('event')] = self.action_counts.get(msg.get('event'), 0) + 1
         self.recent_actions.append({'t': round(time.time(), 3), **msg})
 
@@ -176,10 +186,15 @@ class AISubSystem(SubSystem):
         if silent != self._ai_silent:
             self._ai_silent = silent
             if silent:
+                self._ai_silent_since = time.time() - self.ai_timeout_s
                 log.warning(f'[ai] watchdog: no heartbeat from the AI for {self.ai_timeout_s:.0f} s '
                             f'(control and held inputs kept)')
             else:
-                log.info('[ai] watchdog: AI heartbeat back')
+                log.info(f'[ai] watchdog: AI heartbeat back after about {time.time() - self._ai_silent_since:.1f} s')
+        if (connected and self.wanted_source == 'ai' and not self._ai_idle and self._last_action_t is not None
+                and time.time() - self._last_action_t >= self.ai_timeout_s):
+            self._ai_idle = True
+            log.warning(f'[ai] no AI input for {self.ai_timeout_s:.0f} s while it has control')
         source = self.wanted_source if connected else 'human'
         if desk is not None and desk.input_source != source:
             if source == 'human':
