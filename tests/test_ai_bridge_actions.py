@@ -83,14 +83,47 @@ class TestAIActions(unittest.TestCase):
         self.assertIsInstance(sent[1], MouseEvent)
         self.assertEqual((sent[1].x, sent[1].y), (960, 270))
 
-    def test_losing_the_ai_releases_its_keys_and_returns_control(self):
+    def test_a_silent_ai_keeps_control_and_its_held_inputs(self):
+        # a slow AI step (no heartbeat for ai_timeout_s) only warns: on a robot, dropping its inputs
+        # mid-motion can make it fall
+        ai, desk, root = _ai_with_desktop()
+        ai.handle_bridge_message({'event': 'want_control', 'value': 'ai'})
+        ai._apply_control()
+        ai.handle_bridge_message({'event': 'key', 'key': 'w', 'pressed': True})
+        root.radio.burst.reset_mock()
+        ai.bridge.ai_is_alive.return_value = False
+        with self.assertLogs(level='WARNING'):
+            ai._apply_control()
+        self.assertEqual(desk.input_source, 'ai')
+        self.assertEqual(ai.wanted_source, 'ai')
+        self.assertFalse(any(isinstance(e, KeyEvent) and not e.pressed for e in _bursts(root)))
+        ai.bridge.ai_is_alive.return_value = True
+        ai._apply_control()
+        ai.handle_bridge_message({'event': 'key', 'key': 'a', 'pressed': True})
+        self.assertEqual(desk.input_source, 'ai')
+
+    def test_a_gap_in_ai_input_is_logged_with_its_length(self):
+        ai, desk, root = _ai_with_desktop()
+        ai.handle_bridge_message({'event': 'want_control', 'value': 'ai'})
+        ai._apply_control()
+        ai.handle_bridge_message({'event': 'key', 'key': 'w', 'pressed': True})
+        ai._last_action_t -= ai.ai_timeout_s + 1
+        with self.assertLogs(level='WARNING') as cm:
+            ai._apply_control()
+        self.assertIn('no AI input', cm.output[0])
+        self.assertEqual(desk.input_source, 'ai')
+        with self.assertLogs(level='INFO') as cm:
+            ai.handle_bridge_message({'event': 'key', 'key': 'w', 'pressed': False})
+        self.assertIn('AI input back after', cm.output[0])
+
+    def test_a_disconnected_ai_releases_its_keys_and_returns_control(self):
         ai, desk, root = _ai_with_desktop()
         ai.handle_bridge_message({'event': 'want_control', 'value': 'ai'})
         ai._apply_control()
         ai.handle_bridge_message({'event': 'key', 'key': 'w', 'pressed': True})
         ai.handle_bridge_message({'event': 'mouse_button', 'button': 'left', 'pressed': True})
         root.radio.burst.reset_mock()
-        ai.bridge.ai_is_alive.return_value = False
+        ai.bridge.connected = False
         ai._apply_control()
         self.assertEqual(desk.input_source, 'human')
         sent = _bursts(root)
